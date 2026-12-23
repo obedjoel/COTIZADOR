@@ -260,6 +260,7 @@ export default function App() {
   const [directoryModalOpen, setDirectoryModalOpen] = useState<boolean>(false);
   const [directorySearch, setDirectorySearch] = useState<string>("");
   const [newDirectorioFormOpen, setNewDirectorioFormOpen] = useState<boolean>(false);
+  const [editingDirectorioIndex, setEditingDirectorioIndex] = useState<number | null>(null);
   const [newDirectorioCliente, setNewDirectorioCliente] = useState<ClientData>({
     nombre: "",
     ruc: "",
@@ -1723,39 +1724,90 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     showNotification(`Cliente "${cliente.nombre}" guardado con éxito en el directorio.`, "success");
   };
 
+  const handleStartEditDirectorioCliente = (cont: ClientData) => {
+    const idx = contactos.indexOf(cont);
+    if (idx === -1) return;
+    setEditingDirectorioIndex(idx);
+    setNewDirectorioCliente({
+      nombre: cont.nombre || "",
+      ruc: cont.ruc || "",
+      contacto: cont.contacto || "",
+      telefono: cont.telefono || ""
+    });
+    setNewDirectorioFormOpen(true);
+  };
+
+  const handleCancelDirectorioForm = () => {
+    setEditingDirectorioIndex(null);
+    setNewDirectorioCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
+    setNewDirectorioFormOpen(false);
+  };
+
   const handleAddNewDirectorioCliente = (loadIntoQuote: boolean = false) => {
-    if (!newDirectorioCliente.nombre.trim()) {
+    const cleanedCliente: ClientData = {
+      nombre: newDirectorioCliente.nombre.trim(),
+      ruc: (newDirectorioCliente.ruc || "").trim(),
+      contacto: (newDirectorioCliente.contacto || "").trim(),
+      telefono: (newDirectorioCliente.telefono || "").trim()
+    };
+
+    if (!cleanedCliente.nombre) {
       showNotification("Ingrese la Empresa / Razón Social para guardarlo.", "error");
       return;
     }
-    const existsIndex = contactos.findIndex(c => c.nombre.toLowerCase().trim() === newDirectorioCliente.nombre.toLowerCase().trim());
-    let updated;
-    if (existsIndex > -1) {
+
+    const isEditing = editingDirectorioIndex !== null && editingDirectorioIndex >= 0 && editingDirectorioIndex < contactos.length;
+    const originalCliente = isEditing ? contactos[editingDirectorioIndex] : null;
+    let updated: ClientData[];
+
+    if (isEditing) {
       updated = [...contactos];
-      updated[existsIndex] = newDirectorioCliente;
+      updated[editingDirectorioIndex] = cleanedCliente;
     } else {
-      updated = [newDirectorioCliente, ...contactos];
+      const existsIndex = contactos.findIndex(c => c.nombre.toLowerCase().trim() === cleanedCliente.nombre.toLowerCase());
+      if (existsIndex > -1) {
+        updated = [...contactos];
+        updated[existsIndex] = cleanedCliente;
+      } else {
+        updated = [cleanedCliente, ...contactos];
+      }
     }
+
     setContactos(updated);
     localStorage.setItem("one_estudio_contactos", JSON.stringify(updated));
+
+    // Si el cliente editado es el mismo que está cargado actualmente en la cotización, sincronizarlo también
+    if (isEditing && originalCliente && cliente.nombre.toLowerCase().trim() === originalCliente.nombre.toLowerCase().trim()) {
+      setCliente(cleanedCliente);
+    }
 
     try {
       const db = getActiveFirebaseDb();
       if (db) {
-        const cleanDocId = newDirectorioCliente.nombre.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60) || `cli_${Date.now()}`;
-        setDoc(doc(db, "directorio_clientes", cleanDocId), newDirectorioCliente, { merge: true }).catch(() => {});
+        const cleanDocId = cleanedCliente.nombre.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60) || `cli_${Date.now()}`;
+        if (isEditing && originalCliente) {
+          const oldDocId = originalCliente.nombre.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60);
+          if (oldDocId && oldDocId !== cleanDocId) {
+            deleteDoc(doc(db, "directorio_clientes", oldDocId)).catch(() => {});
+          }
+        }
+        setDoc(doc(db, "directorio_clientes", cleanDocId), cleanedCliente, { merge: true }).catch(() => {});
       }
     } catch (_) {}
 
-    showNotification(`Cliente "${newDirectorioCliente.nombre}" guardado en el directorio.`, "success");
+    showNotification(
+      isEditing
+        ? `Cliente "${cleanedCliente.nombre}" actualizado en el directorio.`
+        : `Cliente "${cleanedCliente.nombre}" guardado en el directorio.`,
+      "success"
+    );
 
     if (loadIntoQuote) {
-      setCliente(newDirectorioCliente);
+      setCliente(cleanedCliente);
       setDirectoryModalOpen(false);
-      showNotification(`Cliente "${newDirectorioCliente.nombre}" cargado en la cotización.`, "success");
+      showNotification(`Cliente "${cleanedCliente.nombre}" cargado en la cotización.`, "success");
     }
-    setNewDirectorioCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
-    setNewDirectorioFormOpen(false);
+    handleCancelDirectorioForm();
   };
 
   const handleLoadSampleContactos = () => {
@@ -1814,6 +1866,9 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     const filtered = contactos.filter(c => c.nombre !== contNombre);
     setContactos(filtered);
     localStorage.setItem("one_estudio_contactos", JSON.stringify(filtered));
+    if (editingDirectorioIndex !== null) {
+      handleCancelDirectorioForm();
+    }
     showNotification(`Cliente "${contNombre}" eliminado del directorio.`, "info");
   };
 
@@ -2247,7 +2302,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                     type="button"
                     onClick={() => {
                       setDirectorySearch("");
-                      setNewDirectorioFormOpen(false);
+                      handleCancelDirectorioForm();
                       setDirectoryModalOpen(true);
                     }}
                     className="text-[10px] font-black uppercase bg-[#040D16] hover:bg-slate-850 text-[#2CB1C9] border-2 border-[#2CB1C9] px-3 py-1.5 rounded-md transition-all cursor-pointer shadow-sm flex items-center gap-1.5 active:scale-95 ring-1 ring-[#2CB1C9]/30"
@@ -2306,7 +2361,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   type="button"
                   onClick={() => {
                     setDirectorySearch("");
-                    setNewDirectorioFormOpen(false);
+                    handleCancelDirectorioForm();
                     setDirectoryModalOpen(true);
                   }}
                   className="text-[10.5px] font-black text-[#2CB1C9] hover:underline flex items-center gap-1 cursor-pointer uppercase tracking-wider"
@@ -3041,18 +3096,26 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setNewDirectorioFormOpen(!newDirectorioFormOpen)}
+                  onClick={() => {
+                    if (newDirectorioFormOpen && editingDirectorioIndex === null) {
+                      handleCancelDirectorioForm();
+                    } else {
+                      setEditingDirectorioIndex(null);
+                      setNewDirectorioCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
+                      setNewDirectorioFormOpen(true);
+                    }
+                  }}
                   className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1"
                   title="Agregar un nuevo cliente directamente al directorio"
                 >
                   <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                  <span>{newDirectorioFormOpen ? "Cerrar Formulario" : "Nuevo Cliente"}</span>
+                  <span>{newDirectorioFormOpen && editingDirectorioIndex === null ? "Cerrar Formulario" : "Nuevo Cliente"}</span>
                 </button>
                 <button 
                   type="button"
                   onClick={() => {
                     setDirectoryModalOpen(false);
-                    setNewDirectorioFormOpen(false);
+                    handleCancelDirectorioForm();
                   }}
                   className="text-slate-400 hover:text-white transition-all cursor-pointer p-1.5 rounded-lg hover:bg-white/10"
                   title="Cerrar directorio"
@@ -3062,14 +3125,23 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
               </div>
             </div>
 
-            {/* In-Modal Quick New Client Form */}
+            {/* In-Modal Quick New / Edit Client Form */}
             {newDirectorioFormOpen && (
-              <div className="p-4 bg-slate-900 text-white border-b border-slate-800 animate-fade-in space-y-3">
+              <div className={`p-4 bg-slate-900 text-white border-b animate-fade-in space-y-3 ${editingDirectorioIndex !== null ? 'border-amber-500/60' : 'border-slate-800'}`}>
                 <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-black text-[#2CB1C9] uppercase tracking-wider flex items-center gap-1.5">
-                    <span>+ Registrar Nuevo Cliente en Directorio</span>
+                  <h4 className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${editingDirectorioIndex !== null ? 'text-amber-400' : 'text-[#2CB1C9]'}`}>
+                    {editingDirectorioIndex !== null ? (
+                      <>
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>Editar Cliente del Directorio</span>
+                      </>
+                    ) : (
+                      <span>+ Registrar Nuevo Cliente en Directorio</span>
+                    )}
                   </h4>
-                  <span className="text-[10px] text-slate-400">Completa los campos deseados</span>
+                  <span className="text-[10px] text-slate-400">
+                    {editingDirectorioIndex !== null ? "Corrige los datos y guarda los cambios" : "Completa los campos deseados"}
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                   <div>
@@ -3116,7 +3188,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => setNewDirectorioFormOpen(false)}
+                    onClick={handleCancelDirectorioForm}
                     className="px-3 py-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
                   >
                     Cancelar
@@ -3124,16 +3196,20 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   <button
                     type="button"
                     onClick={() => handleAddNewDirectorioCliente(false)}
-                    className="bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                    className={`font-bold text-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                      editingDirectorioIndex !== null
+                        ? "bg-amber-500 hover:bg-amber-400 text-slate-950 font-black"
+                        : "bg-slate-700 hover:bg-slate-600 text-white"
+                    }`}
                   >
-                    Solo Guardar en Directorio
+                    {editingDirectorioIndex !== null ? "Guardar Cambios" : "Solo Guardar en Directorio"}
                   </button>
                   <button
                     type="button"
                     onClick={() => handleAddNewDirectorioCliente(true)}
                     className="bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs px-4 py-1.5 rounded-lg transition-colors cursor-pointer shadow-sm"
                   >
-                    Guardar y Elegir para Cotización
+                    {editingDirectorioIndex !== null ? "Guardar y Cargar en Cotización" : "Guardar y Elegir para Cotización"}
                   </button>
                 </div>
               </div>
@@ -3204,11 +3280,17 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   </button>
                 </div>
               ) : (
-                filteredContactos.map((cont, cIdx) => (
+                filteredContactos.map((cont, cIdx) => {
+                  const isBeingEdited = editingDirectorioIndex !== null && contactos[editingDirectorioIndex] === cont;
+                  return (
                   <div 
                     key={cIdx}
                     onClick={() => handleSelectContacto(cont)}
-                    className="bg-white border border-slate-200 hover:border-[#2CB1C9] hover:shadow-md rounded-xl p-3.5 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 group cursor-pointer"
+                    className={`bg-white border rounded-xl p-3.5 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 group cursor-pointer ${
+                      isBeingEdited
+                        ? "border-amber-400 ring-2 ring-amber-400/25 shadow-md"
+                        : "border-slate-200 hover:border-[#2CB1C9] hover:shadow-md"
+                    }`}
                   >
                     <div className="space-y-1.5 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -3218,6 +3300,11 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                         {cont.ruc && (
                           <span className="bg-slate-100 text-slate-700 font-mono text-[10px] font-bold px-2 py-0.5 rounded border border-slate-200">
                             RUC: {cont.ruc}
+                          </span>
+                        )}
+                        {isBeingEdited && (
+                          <span className="bg-amber-100 text-amber-800 text-[9.5px] font-black px-2 py-0.5 rounded uppercase">
+                            Editando
                           </span>
                         )}
                       </div>
@@ -3235,7 +3322,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
                         onClick={() => handleSelectContacto(cont)}
@@ -3247,6 +3334,14 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       </button>
                       <button
                         type="button"
+                        onClick={() => handleStartEditDirectorioCliente(cont)}
+                        className="text-amber-600 hover:text-amber-800 hover:bg-amber-50 p-2 rounded-lg transition-all cursor-pointer border border-transparent hover:border-amber-200"
+                        title="Editar nombre, RUC, contacto o teléfono del cliente"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handleDeleteSingleContacto(cont.nombre)}
                         className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 p-2 rounded-lg transition-all cursor-pointer"
                         title="Eliminar este cliente del directorio"
@@ -3255,7 +3350,8 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
 
@@ -3279,7 +3375,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 type="button"
                 onClick={() => {
                   setDirectoryModalOpen(false);
-                  setNewDirectorioFormOpen(false);
+                  handleCancelDirectorioForm();
                 }}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer uppercase tracking-wider"
               >
