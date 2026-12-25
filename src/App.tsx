@@ -1,23 +1,65 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ChangeEvent, type MouseEvent } from "react";
 import { 
   Trash2, Plus, Check, Edit2, History, RotateCcw, 
   Loader2, Download, Eye, AlertCircle, CheckCircle, RefreshCw, X,
   Palette, Sliders, ChevronDown, ChevronUp, Copy, ArrowUp, ArrowDown, Camera,
   Database, Wifi, WifiOff, Cloud, Server, Globe, Settings, Upload, Sparkles, FileText, CheckSquare,
   MessageCircle, Printer, Send, Mail, ExternalLink, Clock, Rocket, CheckCircle2,
-  Users, Search
+  Users, Search, LogOut, ShieldCheck, FolderOpen, Table2, AlertTriangle
 } from "lucide-react";
 import html2canvas from "html2canvas-pro";
 import jsPDF from "jspdf";
-import { Cotizacion, CotizacionItem, ClientData } from "./types";
+import { Cotizacion, CotizacionItem, ClientData, SyncMetadata, SyncStatus, TrashedQuote, TrashedClient } from "./types";
 import logoOne from "./logoONEtransparente.png";
-import { initAuth, googleSignIn, getAccessToken } from "./googleAuth";
-import { createSpreadsheet, appendRow, getSpreadsheetData } from "./googleSheetsService";
+import {
+  AUTHORIZED_EMAIL,
+  initAuth,
+  googleSignIn,
+  getAccessToken,
+  invalidateAccessToken,
+  logout as googleLogout,
+} from "./googleAuth";
+import {
+  computeNextRandomQuoteNumber,
+  saveQuoteWithSync,
+  deleteQuoteWithSync,
+  restoreQuoteFromTrashWithSync,
+  permanentlyDeleteQuoteFromTrashWithSync,
+  upsertClientWithSync,
+  moveClientsToTrashWithSync,
+  restoreClientFromTrashWithSync,
+  permanentlyDeleteClientFromTrashWithSync,
+  emptyTrashWithSync,
+  syncAllWithCloud,
+  rebuildSheetsFromDrive,
+  readLocalQuotes,
+  writeLocalQuotes,
+  readLocalClients,
+  readLocalTombstones,
+  readLocalTrashedQuotes,
+  readLocalTrashedClients,
+  readLocalClientTombstones,
+  isClientsSyncDirty,
+  getClientStableId,
+  ensureLocalSafetySnapshot,
+  readLocalSafetySnapshot,
+  readPendingQueue,
+  removePendingOperation,
+  readSyncMetadata,
+  analyzeMigrationSources,
+  executeMigrationToDrive,
+  type MigrationAnalysis,
+  type MigrationExecutionResult,
+} from "./syncService";
+import { getOrCreateDriveFolder, listQuotesFromDrive } from "./googleDriveService";
+import { HistoryModal } from "./components/HistoryModal";
+import { DirectoryModal } from "./components/DirectoryModal";
+import { TrashModal, type TrashTab } from "./components/TrashModal";
 import defaultFirebaseConfig from "../firebase-applet-config.json";
 
-// Dynamic Client-side Firebase Firestore initialization helper
+// Dynamic Client-side Firebase Firestore initialization helper (used for legacy migration / fallback)
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore, collection, doc, setDoc, getDocs, deleteDoc, query, orderBy, limit, doc as firestoreDoc, getDoc as firestoreGetDoc } from "firebase/firestore";
+import { getFirestore, collection, doc, setDoc, getDocs, deleteDoc } from "firebase/firestore";
 
 let firebaseInstanceApp: any = null;
 let firestoreInstanceDb: any = null;
@@ -188,19 +230,7 @@ export const CONDICIONES_CLAUSULAS = [
 ];
 
 const getNextSuggestedInvoiceNumber = (prefix: string, list: Cotizacion[]) => {
-  const prefixMatches = list.filter(q => q.prefix === prefix);
-  if (prefixMatches.length === 0) {
-    return "00001";
-  }
-  const numbers = prefixMatches.map(q => {
-    const val = parseInt(q.numero, 10);
-    return isNaN(val) ? 0 : val;
-  });
-  const maxNum = Math.max(...numbers);
-  // Increment randomly between 1 and 3 to simulate higher activity
-  const increment = Math.floor(Math.random() * 3) + 1;
-  const nextNum = maxNum + increment;
-  return String(nextNum).padStart(5, "0");
+  return computeNextRandomQuoteNumber(prefix, list, readLocalTombstones());
 };
 
 export default function App() {
@@ -258,15 +288,22 @@ export default function App() {
   const [taxRate, setTaxRate] = useState<number>(18);
   const [contactos, setContactos] = useState<ClientData[]>([]);
   const [directoryModalOpen, setDirectoryModalOpen] = useState<boolean>(false);
-  const [directorySearch, setDirectorySearch] = useState<string>("");
-  const [newDirectorioFormOpen, setNewDirectorioFormOpen] = useState<boolean>(false);
-  const [editingDirectorioIndex, setEditingDirectorioIndex] = useState<number | null>(null);
-  const [newDirectorioCliente, setNewDirectorioCliente] = useState<ClientData>({
-    nombre: "",
-    ruc: "",
-    contacto: "",
-    telefono: ""
-  });
+
+  // Recycle Bin (Papelera) state for soft-deleted quotes and clients
+  const [trashedQuotes, setTrashedQuotes] = useState<Record<string, TrashedQuote>>({});
+  const [trashedClients, setTrashedClients] = useState<Record<string, TrashedClient>>({});
+  const [trashModalOpen, setTrashModalOpen] = useState<boolean>(false);
+  const [trashInitialTab, setTrashInitialTab] = useState<TrashTab>("quotes");
+
+  const trashedQuotesCount = Object.keys(trashedQuotes).length;
+  const trashedClientsCount = Object.keys(trashedClients).length;
+  const trashedTotalCount = trashedQuotesCount + trashedClientsCount;
+
+  const formatCurrency = (val: number, symbol: string = moneda) =>
+    `${symbol} ${Number(val || 0).toLocaleString("es-PE", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   
   // SUNAT-Style Pop-up Modal State for Items
   const [itemModalOpen, setItemModalOpen] = useState<boolean>(false);
@@ -294,10 +331,46 @@ export default function App() {
   const [salesCustomMessage, setSalesCustomMessage] = useState<string>("");
   const [currentQuoteStatus, setCurrentQuoteStatus] = useState<"pendiente" | "aprobada" | "rechazada">("pendiente");
 
-  // Database Integration State (Cloud Firestore out-of-the-box + Local offline persistence)
-  const [dbSource, setDbSource] = useState<"server" | "offline" | "firebase" | "gsheets">("firebase");
+  // Database & Cloud Sync Integration State (Google Drive primary + Google Sheets index + Local offline cache)
+  const [dbSource, setDbSource] = useState<"gdrive" | "offline" | "firebase" | "server">("gdrive");
   const [firebaseConfigStr, setFirebaseConfigStr] = useState<string>("");
   const [showDbSettings, setShowDbSettings] = useState<boolean>(false);
+
+  // Google Auth State (Single authorized owner account)
+  const [authUser, setAuthUser] = useState<{ email: string; displayName: string | null; photoURL: string | null } | null>(null);
+  const [hasWorkspaceAccess, setHasWorkspaceAccess] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+
+  // Real Multi-Device Sync State
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("pending");
+  const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(null);
+  const [sheetsWarning, setSheetsWarning] = useState<string | null>(null);
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
+  const [syncMeta, setSyncMeta] = useState<SyncMetadata>(() => readSyncMetadata());
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== "undefined" ? navigator.onLine : true);
+  const [isRebuildingSheets, setIsRebuildingSheets] = useState<boolean>(false);
+
+  // Existing quote editing tracker (prevents altering quote number on edit & preserves original createdAt)
+  const [editingQuoteId, setEditingQuoteId] = useState<string | null>(null);
+  const [editingQuoteCreatedAt, setEditingQuoteCreatedAt] = useState<string | null>(null);
+  const [editingQuoteBaseUpdatedAt, setEditingQuoteBaseUpdatedAt] = useState<string | null>(null);
+  const [editingQuoteDriveFileId, setEditingQuoteDriveFileId] = useState<string | null>(null);
+
+  // Remote conflict resolution modal
+  const [conflictModal, setConflictModal] = useState<{
+    open: boolean;
+    localQuote: Cotizacion | null;
+    remoteQuote: Cotizacion | null;
+  }>({ open: false, localQuote: null, remoteQuote: null });
+
+  // Non-destructive Migration Assistant modal state
+  const [migrationModalOpen, setMigrationModalOpen] = useState<boolean>(false);
+  const [migrationStep, setMigrationStep] = useState<"idle" | "scanning" | "analyzed" | "migrating" | "done">("idle");
+  const [migrationAnalysis, setMigrationAnalysis] = useState<MigrationAnalysis | null>(null);
+  const [migrationBackupDownloaded, setMigrationBackupDownloaded] = useState<boolean>(false);
+  const [migrationProgress, setMigrationProgress] = useState<{ current: number; total: number; quoteId: string } | null>(null);
+  const [migrationResult, setMigrationResult] = useState<MigrationExecutionResult | null>(null);
 
   // Custom confirmation dialog (Bypasses iframe sandboxed window.confirm blocking)
   const [confirmModal, setConfirmModal] = useState<{
@@ -371,7 +444,10 @@ export default function App() {
     setFechaActual(activeFecha);
     setCotizacionPrefix(activePrefix);
 
-    const offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
+    // 0. Guarantee verifiable safety snapshot of existing local quotes & clients BEFORE any persistence read/write
+    ensureLocalSafetySnapshot();
+
+    const offlineHist = readLocalQuotes();
 
     const raw = localStorage.getItem("one_estudio_autosave_checkpoint1");
     if (raw) {
@@ -425,36 +501,47 @@ export default function App() {
       setCotizacionNumero(getNextSuggestedInvoiceNumber(activePrefix, offlineHist));
     }
 
-    // Load saved client contacts directory and auto-merge any clients from offlineHist
-    let loadedContactos: ClientData[] = [];
-    const storedContactos = localStorage.getItem("one_estudio_contactos");
-    if (storedContactos) {
-      try {
-        loadedContactos = JSON.parse(storedContactos);
-      } catch (e) {
-        console.error("Error loading contacts directory", e);
-      }
-    }
+    // Load saved client contacts directory (preserving one_estudio_contactos intact, respecting Trash/tombstones)
+    const initialTrashedQuotes = readLocalTrashedQuotes();
+    const initialTrashedClients = readLocalTrashedClients();
+    const initialClientTombstones = readLocalClientTombstones();
+    setTrashedQuotes(initialTrashedQuotes);
+    setTrashedClients(initialTrashedClients);
+
+    const loadedContactos: ClientData[] = [...readLocalClients()];
     if (offlineHist && Array.isArray(offlineHist)) {
       offlineHist.forEach((q: Cotizacion) => {
         if (q.cliente && q.cliente.nombre && q.cliente.nombre.trim()) {
-          const exists = loadedContactos.some(c => c.nombre.toLowerCase().trim() === q.cliente.nombre.toLowerCase().trim());
+          const cid = getClientStableId(q.cliente);
+          const isTrashedOrDeleted =
+            Boolean(initialTrashedClients[cid]) ||
+            Boolean(
+              initialClientTombstones[cid] &&
+                (!initialClientTombstones[cid].restoredAt ||
+                  new Date(initialClientTombstones[cid].deletedAt).getTime() >
+                    new Date(initialClientTombstones[cid].restoredAt!).getTime())
+            );
+          if (isTrashedOrDeleted) return;
+          const exists = loadedContactos.some(
+            (c) =>
+              getClientStableId(c) === cid ||
+              c.nombre.toLowerCase().trim() === q.cliente.nombre.toLowerCase().trim()
+          );
           if (!exists) {
-            loadedContactos.push(q.cliente);
+            loadedContactos.push({ ...q.cliente, id: cid });
           }
         }
       });
     }
     setContactos(loadedContactos);
 
-    // Load custom database settings and selection
+    // Load database channel selection (default: Google Drive + Sheets)
     const savedDbSource = localStorage.getItem("one_db_source");
-    if (savedDbSource === "server" || savedDbSource === "offline" || savedDbSource === "firebase") {
+    if (savedDbSource === "gdrive" || savedDbSource === "offline" || savedDbSource === "firebase" || savedDbSource === "server") {
       setDbSource(savedDbSource);
     } else {
-      // Default to "firebase" Cloud so quotes can sync across devices without manual setup
-      setDbSource("firebase");
-      localStorage.setItem("one_db_source", "firebase");
+      setDbSource("gdrive");
+      localStorage.setItem("one_db_source", "gdrive");
     }
 
     const savedKeys = localStorage.getItem("one_firebase_config_keys");
@@ -462,47 +549,85 @@ export default function App() {
       setFirebaseConfigStr(savedKeys);
     }
 
-    import("./googleAuth").then(({ initAuth }) => {
-      initAuth();
-    }).catch(e => console.error("Could not init google auth", e));
+    // Load local cache & pending state immediately (NEVER deletes existing quotes or clients on init)
+    const initialLocalQuotes = readLocalQuotes();
+    const initialPending = readPendingQueue();
+    const initialMeta = readSyncMetadata();
+    setHistoryList(initialLocalQuotes);
+    setPendingSyncCount(initialPending.length + (isClientsSyncDirty() ? 1 : 0));
+    setSyncMeta(initialMeta);
+    setSyncStatus(
+      initialPending.length > 0 || isClientsSyncDirty()
+        ? "pending"
+        : initialMeta.lastSyncedAt
+          ? "synced"
+          : "pending"
+    );
+
+    // Initialize Firebase Google Auth listener (single authorized account)
+    const unsubscribeAuth = initAuth(
+      (user, workspaceReady) => {
+        setAuthUser({
+          email: user.email || "",
+          displayName: user.displayName,
+          photoURL: user.photoURL,
+        });
+        setHasWorkspaceAccess(workspaceReady);
+        setAuthError(null);
+      },
+      (reason) => {
+        setAuthUser(null);
+        setHasWorkspaceAccess(false);
+        if (reason) {
+          setAuthError(reason);
+          showNotification(reason, "error");
+        }
+      }
+    );
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      const token = getAccessToken();
+      const pending = readPendingQueue();
+      if (token && (pending.length > 0 || isClientsSyncDirty())) {
+        syncAllWithCloud({ accessToken: token, isOnline: true }).then((res) => {
+          setHistoryList(res.mergedQuotes);
+          setTrashedQuotes(res.trashedQuotes);
+          setContactos(res.clients);
+          setTrashedClients(res.trashedClients);
+          setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+          setSyncMeta(res.meta);
+          setSyncStatus(res.status);
+          setSheetsWarning(res.sheetsWarning || null);
+          if (res.status === "synced") {
+            setSyncErrorDetail(null);
+            showNotification(
+              `Conexión recuperada: ${res.uploaded} subida(s) y ${res.deleted} eliminación(es) sincronizadas con Drive.`,
+              "success"
+            );
+          } else if (res.authRequired) {
+            invalidateAccessToken();
+            setHasWorkspaceAccess(false);
+            setSyncErrorDetail(res.errorMessage || "Reautoriza tu cuenta de Google.");
+          }
+        });
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setSyncStatus("pending");
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
 
     setIsLoaded(true);
 
-    // Initial silent history fetch to pre-populate quotes
-    setTimeout(() => {
-      const activeSource = savedDbSource || "firebase";
-      if (activeSource === "firebase") {
-        const db = getActiveFirebaseDb();
-        if (db) {
-          const colRef = collection(db, "cotizaciones");
-          getDocs(colRef).then(snapshot => {
-            const data = snapshot.docs.map(docVal => docVal.data() as Cotizacion);
-            data.sort((a, b) => {
-              const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-              const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-              return dateB - dateA;
-            });
-            if (data.length) {
-              setHistoryList(data);
-              localStorage.setItem("one_hist_checkpoint1", JSON.stringify(data));
-            } else {
-              const localH = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-              setHistoryList(localH);
-            }
-          }).catch(e => {
-            console.warn("Background firestore fetch failed, using local history", e);
-            const localH = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-            setHistoryList(localH);
-          });
-        } else {
-          const localH = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-          setHistoryList(localH);
-        }
-      } else {
-        const localH = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-        setHistoryList(localH);
-      }
-    }, 500);
+    return () => {
+      unsubscribeAuth();
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
   }, []);
 
   // Universal Autoflow Autosave Effect! Triggered automatically on state transitions
@@ -563,45 +688,98 @@ export default function App() {
     }, 4500);
   };
 
-  // Sync / REST backend calls & Dynamic Cloud Database (Option 3 Implementation)
+  // Google Sign-In & Reauthorization (single owner account: AUTHORIZED_EMAIL)
+  const handleGoogleSignIn = async (options?: { forceConsent?: boolean; skipAutoSync?: boolean }): Promise<string | null> => {
+    setIsAuthenticating(true);
+    setAuthError(null);
+    try {
+      const authRes = await googleSignIn({ forceConsent: options?.forceConsent });
+      setAuthUser({
+        email: authRes.user.email || "",
+        displayName: authRes.user.displayName,
+        photoURL: authRes.user.photoURL,
+      });
+      setHasWorkspaceAccess(true);
+      showNotification(`Sesión autorizada como ${authRes.user.email}. Conectado a Google Drive y Sheets.`, "success");
+
+      if (!options?.skipAutoSync) {
+        await handleSyncCloudAndLocal({ explicitToken: authRes.accessToken, silent: false });
+      }
+      return authRes.accessToken;
+    } catch (err: any) {
+      const msg = err?.message || "No se pudo iniciar sesión con Google.";
+      setAuthError(msg);
+      setHasWorkspaceAccess(false);
+      showNotification(msg, "error");
+      return null;
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleGoogleLogout = async () => {
+    await googleLogout();
+    setAuthUser(null);
+    setHasWorkspaceAccess(false);
+    setAuthError(null);
+    setSyncStatus(readPendingQueue().length > 0 ? "pending" : "pending");
+    showNotification("Sesión de Google cerrada. Tu copia local permanece intacta.", "info");
+  };
+
+  // Sync / REST backend calls & Google Drive Primary History Fetch
   const fetchHistory = async () => {
     setLoadingHistory(true);
     try {
-      if (dbSource === "firebase") {
+      if (dbSource === "gdrive") {
+        // Always show local cache immediately (never clears local copy)
+        const localCached = readLocalQuotes();
+        setHistoryList(localCached);
+        const token = getAccessToken();
+
+        if (!token) {
+          setHasWorkspaceAccess(false);
+          setSyncStatus(readPendingQueue().length > 0 ? "pending" : "pending");
+          if (localCached.length > 0) {
+            showNotification(
+              `Mostrando ${localCached.length} cotización(es) locales. Conecta Google Drive para sincronizar entre dispositivos.`,
+              "info"
+            );
+          }
+          return;
+        }
+
+        await handleSyncCloudAndLocal({ explicitToken: token, silent: true });
+      } else if (dbSource === "firebase") {
         const db = getActiveFirebaseDb();
         if (!db) {
           showNotification("Firestore no configurado. Ingrese sus credenciales en 'Ajustes BD'.", "error");
-          setHistoryList([]);
           return;
         }
         try {
           const colRef = collection(db, "cotizaciones");
           const snapshot = await getDocs(colRef);
           const data = snapshot.docs.map(docVal => docVal.data() as Cotizacion);
-          // Sort by createdAt or reference descending
           data.sort((a, b) => {
             const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
             const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
             return dateB - dateA;
           });
           setHistoryList(data);
-          showNotification(`Cargadas ${data.length} cotizaciones desde Firestore Cloud.`, "success");
+          showNotification(`Cargadas ${data.length} cotizaciones desde Firestore (respaldo legado).`, "success");
         } catch (dbErr: any) {
           console.error("Firestore read error:", dbErr);
           showNotification(`Error al leer de Firestore: ${dbErr.message}`, "error");
         }
-      } else if (dbSource === "offline" || dbSource === "gsheets") {
-        // Pure local persistence
-        const offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
+      } else if (dbSource === "offline") {
+        const offlineHist = readLocalQuotes();
         setHistoryList(offlineHist);
         showNotification(`Cargadas ${offlineHist.length} cotizaciones locales (Dispositivo).`, "success");
       } else {
-        // Standard REST endpoint fallback
         const { getIdToken } = await import("./googleAuth");
         const token = await getIdToken();
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (token) headers["Authorization"] = `Bearer ${token}`;
-        
+
         const res = await fetch("/api/cotizaciones", { headers });
         if (res.ok) {
           const data = await res.json();
@@ -612,25 +790,22 @@ export default function App() {
       }
     } catch (err) {
       console.error(err);
-      showNotification("Error de red o conexión al consultar historial.", "error");
+      showNotification("Error de red al consultar historial. Se conserva tu copia local.", "error");
     } finally {
       setLoadingHistory(false);
     }
   };
 
-  const handleSaveToDatabase = async () => {
-    const validItems = items.filter(i => i.producto.trim() !== "");
-    if (!validItems.length) {
-      showNotification("Por favor, agregue al menos un ítem o concepto de servicio.", "info");
-      return;
-    }
+  const buildCurrentQuotePayload = (overrideNumero?: string): Cotizacion => {
+    const activeNum = overrideNumero || cotizacionNumero;
+    const quoteId = `${cotizacionPrefix}${activeNum}`;
+    const isEditingExisting = !overrideNumero && editingQuoteId === quoteId;
+    const existingLocal = readLocalQuotes().find((q) => q.id === quoteId);
+    const nowIso = new Date().toISOString();
 
-    setLoading(true);
-    const quoteId = `${cotizacionPrefix}${cotizacionNumero}`;
-    
-    const payload: Cotizacion = {
+    return {
       id: quoteId,
-      numero: cotizacionNumero,
+      numero: activeNum,
       prefix: cotizacionPrefix,
       fecha: fechaActual,
       cliente,
@@ -641,8 +816,6 @@ export default function App() {
       subtotal,
       igv,
       total,
-      
-      // Injecting our advanced features for cloud sync persistence!
       moneda,
       discountPercentage,
       discountAmount,
@@ -660,93 +833,179 @@ export default function App() {
       emisorEmail,
       emisorDireccion,
       taxRate,
-      createdAt: new Date().toISOString()
+      status: currentQuoteStatus,
+      createdAt: isEditingExisting
+        ? editingQuoteCreatedAt || existingLocal?.createdAt || nowIso
+        : existingLocal?.createdAt || nowIso,
+      updatedAt: nowIso,
+      driveFileId: isEditingExisting
+        ? editingQuoteDriveFileId || existingLocal?.driveFileId
+        : existingLocal?.driveFileId,
     };
+  };
+
+  const handleSaveToDatabase = async (options?: { forceOverwrite?: boolean; saveAsNewNumber?: boolean }) => {
+    const validItems = items.filter(i => i.producto.trim() !== "");
+    if (!validItems.length) {
+      showNotification("Por favor, agregue al menos un ítem o concepto de servicio.", "info");
+      return;
+    }
+
+    setLoading(true);
+    let overrideNumero: string | undefined;
+    if (options?.saveAsNewNumber) {
+      const mergedKnown = historyList.length ? historyList : readLocalQuotes();
+      overrideNumero = computeNextRandomQuoteNumber(cotizacionPrefix, mergedKnown, readLocalTombstones());
+      setCotizacionNumero(overrideNumero);
+      setEditingQuoteId(null);
+      setEditingQuoteCreatedAt(null);
+      setEditingQuoteBaseUpdatedAt(null);
+      setEditingQuoteDriveFileId(null);
+    }
+
+    const payload = buildCurrentQuotePayload(overrideNumero);
+    const quoteId = payload.id;
+    const isEditingExisting = !options?.saveAsNewNumber && editingQuoteId === quoteId;
 
     try {
-      if (dbSource === "firebase") {
+      if (dbSource === "gdrive") {
+        setSyncStatus("syncing");
+        setSyncErrorDetail(null);
+        setSheetsWarning(null);
+
+        const accessToken = getAccessToken();
+        const result = await saveQuoteWithSync(payload, {
+          accessToken,
+          baseRemoteUpdatedAt: isEditingExisting ? editingQuoteBaseUpdatedAt : null,
+          forceOverwrite: options?.forceOverwrite,
+          isOnline,
+        });
+
+        setHistoryList(result.mergedQuotes);
+        setSyncMeta(result.meta);
+        setPendingSyncCount(readPendingQueue().length);
+
+        if (result.status === "conflict" && result.remoteConflictQuote) {
+          setSyncStatus("pending");
+          setConflictModal({
+            open: true,
+            localQuote: result.savedQuote,
+            remoteQuote: result.remoteConflictQuote,
+          });
+          showNotification(
+            `Conflicto detectado en ${quoteId}: existe una modificación más reciente en Google Drive.`,
+            "info"
+          );
+          return;
+        }
+
+        setSyncStatus(result.status);
+        setSheetsWarning(result.sheetsWarning || null);
+
+        if (result.authRequired) {
+          invalidateAccessToken();
+          setHasWorkspaceAccess(false);
+        }
+
+        if (result.status === "synced") {
+          setSyncErrorDetail(null);
+          if (isEditingExisting) {
+            // Req 6: Do NOT modify quote number when editing an existing quotation
+            setEditingQuoteCreatedAt(result.savedQuote.createdAt || null);
+            setEditingQuoteBaseUpdatedAt(result.savedQuote.updatedAt || null);
+            setEditingQuoteDriveFileId(result.savedQuote.driveFileId || null);
+            showNotification(
+              result.sheetsWarning
+                ? `Cotización ${quoteId} actualizada en Google Drive (aviso en Sheets: revisa la barra superior).`
+                : `Cotización ${quoteId} actualizada y sincronizada en Google Drive y Sheets.`,
+              "success"
+            );
+          } else {
+            const nextNum = computeNextRandomQuoteNumber(
+              cotizacionPrefix,
+              result.mergedQuotes,
+              readLocalTombstones()
+            );
+            setCotizacionNumero(nextNum);
+            setEditingQuoteId(null);
+            setEditingQuoteCreatedAt(null);
+            setEditingQuoteBaseUpdatedAt(null);
+            setEditingQuoteDriveFileId(null);
+            showNotification(
+              result.sheetsWarning
+                ? `Cotización ${quoteId} guardada en Google Drive (Sheets con aviso). Siguiente N°: ${nextNum}.`
+                : `Cotización ${quoteId} sincronizada en Drive y Sheets. Nueva correlativa aleatoria: N° ${nextNum}.`,
+              "success"
+            );
+          }
+        } else {
+          // NEVER claim synced when Drive did not complete!
+          setSyncErrorDetail(result.errorMessage || "Pendiente de sincronización con Google Drive.");
+          if (isEditingExisting) {
+            setEditingQuoteBaseUpdatedAt(result.savedQuote.updatedAt || null);
+            showNotification(
+              `Cambios de ${quoteId} guardados localmente (Pendiente de sincronizar con Drive).`,
+              "info"
+            );
+          } else {
+            const nextNum = computeNextRandomQuoteNumber(
+              cotizacionPrefix,
+              result.mergedQuotes,
+              readLocalTombstones()
+            );
+            setCotizacionNumero(nextNum);
+            setEditingQuoteId(null);
+            setEditingQuoteCreatedAt(null);
+            setEditingQuoteBaseUpdatedAt(null);
+            setEditingQuoteDriveFileId(null);
+            showNotification(
+              result.errorMessage ||
+                `Cotización ${quoteId} guardada localmente como PENDIENTE. Siguiente N°: ${nextNum}.`,
+              "info"
+            );
+          }
+        }
+      } else if (dbSource === "firebase") {
         const db = getActiveFirebaseDb();
         if (!db) {
           showNotification("Firebase Firestore no configurado. Ingrese sus credenciales.", "error");
-          setLoading(false);
           return;
         }
         const docRef = doc(db, "cotizaciones", quoteId);
         await setDoc(docRef, payload);
-        
-        // Also keep local history copy for instant sync
-        let hist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-        const idx = hist.findIndex((c: any) => c.id === payload.id);
+
+        const hist = readLocalQuotes();
+        const idx = hist.findIndex((c) => c.id === payload.id);
         if (idx > -1) hist[idx] = payload;
         else hist.unshift(payload);
         localStorage.setItem("one_hist_checkpoint1", JSON.stringify(hist));
+        setHistoryList(hist);
 
-        // Auto-increment dynamically upon successful save
-        const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
-        setCotizacionNumero(nextNum);
-        showNotification(`Cotización ${quoteId} guardada. El número de cotización cambió aleatoriamente a la N° ${nextNum}.`, "success");
-      } else if (dbSource === "gsheets") {
-        // Authenticate with Google
-        let token = getAccessToken();
-        if (!token) {
-          try {
-            const authRes = await googleSignIn();
-            if (authRes) token = authRes.accessToken;
-          } catch (e) {
-            console.error(e);
-            showNotification("Requiere iniciar sesión en Google para guardar en Sheets.", "error");
-            setLoading(false);
-            return;
-          }
-        }
-        
-        if (token) {
-          let sheetId = localStorage.getItem("one_gsheets_id");
-          if (!sheetId) {
-            showNotification("Creando hoja de cálculo inicial...", "info");
-            sheetId = await createSpreadsheet(token);
-            localStorage.setItem("one_gsheets_id", sheetId);
-          }
-          
-          await appendRow(sheetId, token, [
-            payload.id,
-            payload.fecha,
-            payload.cliente.nombre,
-            payload.cliente.ruc,
-            payload.proyecto,
-            payload.subtotal,
-            payload.igv,
-            payload.total,
-            payload.moneda,
-            "Guardado Exitosamente"
-          ]);
-          
-          // Keep local history
-          let hist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-          const idx = hist.findIndex((c: any) => c.id === payload.id);
-          if (idx > -1) hist[idx] = payload;
-          else hist.unshift(payload);
-          localStorage.setItem("one_hist_checkpoint1", JSON.stringify(hist));
-          
+        if (isEditingExisting) {
+          setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
+          showNotification(`Cotización ${quoteId} actualizada en Firestore.`, "success");
+        } else {
           const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
           setCotizacionNumero(nextNum);
-          
-          showNotification(`Cotización ${quoteId} sincronizada. Vista disponible en Google Sheets.`, "success");
+          showNotification(`Cotización ${quoteId} guardada. Siguiente N° aleatorio: ${nextNum}.`, "success");
         }
       } else if (dbSource === "offline") {
-        // Pure local offline directory saving
-        let hist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-        const idx = hist.findIndex((c: any) => c.id === payload.id);
+        const hist = readLocalQuotes();
+        const idx = hist.findIndex((c) => c.id === payload.id);
         if (idx > -1) hist[idx] = payload;
         else hist.unshift(payload);
         localStorage.setItem("one_hist_checkpoint1", JSON.stringify(hist));
+        setHistoryList(hist);
 
-        // Auto-increment dynamically upon successful save
-        const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
-        setCotizacionNumero(nextNum);
-        showNotification(`Cotización ${quoteId} guardada localmente. Nueva correlativa: N° ${nextNum}.`, "success");
+        if (isEditingExisting) {
+          setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
+          showNotification(`Cotización ${quoteId} actualizada localmente.`, "success");
+        } else {
+          const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
+          setCotizacionNumero(nextNum);
+          showNotification(`Cotización ${quoteId} guardada localmente. Nueva correlativa: N° ${nextNum}.`, "success");
+        }
       } else {
-        // Standard REST endpoint
         const { getIdToken } = await import("./googleAuth");
         const token = await getIdToken();
         const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -759,23 +1018,29 @@ export default function App() {
         });
 
         if (response.ok) {
-          // Update client local storage history list as well
-          let hist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-          const idx = hist.findIndex((c: any) => c.id === payload.id);
+          const hist = readLocalQuotes();
+          const idx = hist.findIndex((c) => c.id === payload.id);
           if (idx > -1) hist[idx] = payload;
           else hist.unshift(payload);
           localStorage.setItem("one_hist_checkpoint1", JSON.stringify(hist));
+          setHistoryList(hist);
 
-          // Auto-increment dynamically upon successful save
-          const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
-          setCotizacionNumero(nextNum);
-          showNotification(`Cotización ${quoteId} guardada en servidor. Próxima correlatividad: N° ${nextNum}.`, "success");
+          if (isEditingExisting) {
+            setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
+            showNotification(`Cotización ${quoteId} actualizada en servidor.`, "success");
+          } else {
+            const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
+            setCotizacionNumero(nextNum);
+            showNotification(`Cotización ${quoteId} guardada en servidor. Próxima correlatividad: N° ${nextNum}.`, "success");
+          }
         } else {
           showNotification("Error de servidor al intentar guardar.", "error");
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setSyncStatus("error");
+      setSyncErrorDetail(err?.message || "Error de conexión al guardar.");
       showNotification("Error de conexión al guardar los datos.", "error");
     } finally {
       setLoading(false);
@@ -818,57 +1083,438 @@ export default function App() {
     });
   };
 
-  // Sincronización bidireccional completa entre el Almacenamiento Local y la Nube Firestore
-  const handleSyncCloudAndLocal = async () => {
-    setLoading(true);
+  // Sincronización bidireccional completa entre Almacenamiento Local y Google Drive (principal) + Sheets (índice)
+  const handleSyncCloudAndLocal = async (options?: { explicitToken?: string | null; silent?: boolean }) => {
+    setSyncStatus("syncing");
+    setSyncErrorDetail(null);
+    if (!options?.silent) setLoading(true);
+
     try {
-      const db = getActiveFirebaseDb();
-      let localHist: Cotizacion[] = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
+      let token = options?.explicitToken ?? getAccessToken();
 
-      if (db) {
-        const colRef = collection(db, "cotizaciones");
-        const snapshot = await getDocs(colRef);
-        const cloudQuotes: Cotizacion[] = snapshot.docs.map(d => d.data() as Cotizacion);
-
-        const cloudMap = new Map(cloudQuotes.map(q => [q.id, q]));
-        const localMap = new Map(localHist.map(q => [q.id, q]));
-
-        let uploaded = 0;
-        // Subir a la nube cualquier cotización guardada localmente que falte en Firestore
-        for (const [id, lq] of localMap.entries()) {
-          if (!cloudMap.has(id)) {
-            await setDoc(doc(db, "cotizaciones", id), lq);
-            cloudMap.set(id, lq);
-            uploaded++;
-          }
+      // If manual sync was clicked without an active token, prompt Google sign-in once
+      if (!token && !options?.silent) {
+        token = await handleGoogleSignIn({ skipAutoSync: true });
+        if (!token) {
+          setSyncStatus(readPendingQueue().length > 0 ? "pending" : "error");
+          return;
         }
+      }
 
-        const merged = Array.from(cloudMap.values());
-        merged.sort((a, b) => {
-          const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-          const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-          return dateB - dateA;
+      const res = await syncAllWithCloud({
+        accessToken: token,
+        isOnline,
+      });
+
+      setHistoryList(res.mergedQuotes);
+      setTrashedQuotes(res.trashedQuotes);
+      setContactos(res.clients);
+      setTrashedClients(res.trashedClients);
+      setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+      setSyncMeta(res.meta);
+      setSyncStatus(res.status);
+      setSheetsWarning(res.sheetsWarning || null);
+
+      if (res.authRequired) {
+        invalidateAccessToken();
+        setHasWorkspaceAccess(false);
+        setSyncErrorDetail(res.errorMessage || "Tu sesión de Google Drive caducó. Reautoriza para sincronizar.");
+        if (!options?.silent) {
+          showNotification(res.errorMessage || "Reautoriza Google Drive para sincronizar.", "error");
+        }
+        return;
+      }
+
+      if (res.conflicts.length > 0) {
+        const firstConflict = res.conflicts[0];
+        setConflictModal({
+          open: true,
+          localQuote: firstConflict.localQuote,
+          remoteQuote: firstConflict.remoteQuote,
         });
+        showNotification(
+          `Se detectó ${res.conflicts.length} conflicto(s) con cambios desde otro dispositivo. Elige qué versión conservar.`,
+          "info"
+        );
+        return;
+      }
 
-        localStorage.setItem("one_hist_checkpoint1", JSON.stringify(merged));
-        setHistoryList(merged);
-        showNotification(`¡Sincronización completada! ${merged.length} cotizaciones consolidadas (${uploaded} respaldadas en la nube).`, "success");
+      // If not currently editing an existing quote, ensure suggested number exceeds cloud max!
+      if (!editingQuoteId && !items.some((i) => i.producto.trim())) {
+        const currentQuoteId = `${cotizacionPrefix}${cotizacionNumero}`;
+        const alreadyTaken =
+          res.mergedQuotes.some((q) => q.id === currentQuoteId) ||
+          Boolean(readLocalTombstones()[currentQuoteId]);
+        if (alreadyTaken) {
+          const safeNext = computeNextRandomQuoteNumber(
+            cotizacionPrefix,
+            res.mergedQuotes,
+            readLocalTombstones()
+          );
+          setCotizacionNumero(safeNext);
+        }
+      }
+
+      if (res.status === "synced") {
+        setSyncErrorDetail(null);
+        if (!options?.silent || res.downloaded > 0 || res.uploaded > 0 || res.deleted > 0) {
+          showNotification(
+            `Sincronizado con Google Drive: ${res.mergedQuotes.length} cotización(es) (${res.downloaded} descargada(s), ${res.uploaded} subida(s), ${res.deleted} eliminada(s)).`,
+            "success"
+          );
+        }
       } else {
-        // Fallback vía API de servidor
-        const res = await fetch("/api/cotizaciones");
-        if (res.ok) {
-          const serverQuotes: Cotizacion[] = await res.json();
-          const mergedMap = new Map(localHist.map(q => [q.id, q]));
-          serverQuotes.forEach(sq => mergedMap.set(sq.id, sq));
-          const merged = Array.from(mergedMap.values());
-          localStorage.setItem("one_hist_checkpoint1", JSON.stringify(merged));
-          setHistoryList(merged);
-          showNotification(`Sincronizado con el servidor: ${merged.length} cotizaciones.`, "success");
+        setSyncErrorDetail(res.errorMessage || "Sincronización incompleta.");
+        if (!options?.silent) {
+          showNotification(res.errorMessage || "No se completó la sincronización con Drive.", "error");
         }
       }
     } catch (err: any) {
       console.error("Sync error:", err);
-      showNotification(`Error durante la sincronización: ${err.message || "Fallo de conexión"}`, "error");
+      setSyncStatus("error");
+      setSyncErrorDetail(err?.message || "Fallo de conexión durante la sincronización.");
+      if (!options?.silent) {
+        showNotification(`Error durante la sincronización: ${err.message || "Fallo de conexión"}`, "error");
+      }
+    } finally {
+      if (!options?.silent) setLoading(false);
+    }
+  };
+
+  // Reconstruir el índice completo de Google Sheets a partir de los archivos en Google Drive
+  const handleRebuildSheetsIndex = () => {
+    triggerConfirm({
+      title: "Reconstruir Índice en Google Sheets",
+      description:
+        "Se leerán todas las cotizaciones almacenadas en Google Drive y se reescribirá la hoja de índice en Google Sheets sin duplicados. ¿Deseas continuar?",
+      confirmText: "Reconstruir Sheets",
+      onConfirm: async () => {
+        setIsRebuildingSheets(true);
+        try {
+          let token = getAccessToken();
+          if (!token) {
+            token = await handleGoogleSignIn({ skipAutoSync: true });
+            if (!token) return;
+          }
+          const rebuilt = await rebuildSheetsFromDrive(token);
+          setSyncMeta(rebuilt.meta);
+          setSheetsWarning(null);
+          showNotification(
+            `Índice de Google Sheets reconstruido con ${rebuilt.rowCount} cotización(es) desde Drive.`,
+            "success"
+          );
+        } catch (err: any) {
+          if (err?.isAuthError) {
+            invalidateAccessToken();
+            setHasWorkspaceAccess(false);
+          }
+          showNotification(
+            `No se pudo reconstruir Sheets: ${err?.message || "Error de conexión"}`,
+            "error"
+          );
+        } finally {
+          setIsRebuildingSheets(false);
+        }
+      },
+    });
+  };
+
+  // Asistente de Migración Segura (detecta Local, Firestore, Servidor y Drive para cotizaciones Y clientes; respalda; valida IDs)
+  const handleOpenMigrationWizard = async () => {
+    setMigrationModalOpen(true);
+    setMigrationStep("scanning");
+    setMigrationAnalysis(null);
+    setMigrationResult(null);
+    setMigrationBackupDownloaded(false);
+    setMigrationProgress(null);
+
+    try {
+      ensureLocalSafetySnapshot();
+      const localQuotes = readLocalQuotes();
+      const localClients = readLocalClients();
+      const localTombstones = readLocalTombstones();
+      const localClientTombstones = readLocalClientTombstones();
+
+      // 1. Scan Firestore quotes AND clients (with 5s timeout so it never hangs)
+      let firestoreQuotes: Cotizacion[] = [];
+      let firestoreClients: ClientData[] = [];
+      try {
+        const db = getActiveFirebaseDb();
+        if (db) {
+          const [qSnap, cSnap]: any = await Promise.race([
+            Promise.all([
+              getDocs(collection(db, "cotizaciones")).catch(() => null),
+              getDocs(collection(db, "directorio_clientes")).catch(() => null),
+            ]),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 5000)),
+          ]);
+          if (qSnap?.docs) {
+            firestoreQuotes = qSnap.docs.map((d: any) => d.data() as Cotizacion).filter((q: any) => q?.id);
+          }
+          if (cSnap?.docs) {
+            firestoreClients = cSnap.docs.map((d: any) => d.data() as ClientData).filter((c: any) => c?.nombre);
+          }
+        }
+      } catch {
+        // Firestore unreachable or not configured — non-fatal
+      }
+
+      // 2. Scan REST Server fallback (with 4s timeout)
+      let serverQuotes: Cotizacion[] = [];
+      try {
+        const { getIdToken } = await import("./googleAuth");
+        const idToken = await getIdToken();
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        const res = await fetch("/api/cotizaciones", { headers, signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const parsed = await res.json();
+          if (Array.isArray(parsed)) serverQuotes = parsed.filter((q: any) => q?.id);
+        }
+      } catch {
+        // Server endpoint unreachable or unauthenticated — non-fatal
+      }
+
+      // 3. Scan existing Google Drive folder if already authorized
+      let driveQuotes: Cotizacion[] = [];
+      let driveClients: ClientData[] = [];
+      let driveTombstones = { ...localTombstones };
+      let driveClientTombstones = { ...localClientTombstones };
+      const token = getAccessToken();
+      if (token) {
+        try {
+          const folder = await getOrCreateDriveFolder(token, syncMeta.driveFolderId);
+          const listed = await listQuotesFromDrive(token, folder.id);
+          driveQuotes = listed.quotes;
+          driveTombstones = { ...localTombstones, ...listed.tombstones };
+          if (listed.clientsDirectory) {
+            driveClients = listed.clientsDirectory.clients || [];
+            driveClientTombstones = {
+              ...localClientTombstones,
+              ...(listed.clientsDirectory.tombstones || {}),
+            };
+          }
+        } catch {
+          // Will require auth before executing migration
+        }
+      }
+
+      const analysis = analyzeMigrationSources({
+        localQuotes,
+        firestoreQuotes,
+        serverQuotes,
+        driveQuotes,
+        tombstones: driveTombstones,
+        localClients,
+        firestoreClients,
+        driveClients,
+        clientTombstones: driveClientTombstones,
+      });
+
+      setMigrationAnalysis(analysis);
+      setMigrationStep("analyzed");
+    } catch (err: any) {
+      showNotification(`Error al analizar fuentes de migración: ${err?.message || "Error"}`, "error");
+      setMigrationStep("idle");
+    }
+  };
+
+  const handleDownloadPreMigrationBackup = () => {
+    if (!migrationAnalysis) return;
+    const backup = {
+      version: "3.1-pre-migration-verified",
+      createdAt: new Date().toISOString(),
+      app: "ONE estudio gráfico - Cotizador",
+      counts: migrationAnalysis.counts,
+      clientCounts: migrationAnalysis.clientCounts,
+      duplicateIds: migrationAnalysis.duplicateIds,
+      clientDuplicateIds: migrationAnalysis.clientDuplicateIds,
+      differences: migrationAnalysis.differences,
+      rawSources: migrationAnalysis.rawSources,
+      rawClientSources: migrationAnalysis.rawClientSources,
+      contactos: readLocalClients(),
+      trashedQuotes: readLocalTrashedQuotes(),
+      trashedClients: readLocalTrashedClients(),
+      tombstones: readLocalTombstones(),
+      clientTombstones: readLocalClientTombstones(),
+      safetySnapshot: readLocalSafetySnapshot(),
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `respaldo_pre_migracion_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setMigrationBackupDownloaded(true);
+    showNotification("Respaldo completo pre-migración (cotizaciones, clientes y papelera) descargado en JSON.", "success");
+  };
+
+  const handleRunMigration = async () => {
+    if (!migrationAnalysis) return;
+    let token = getAccessToken();
+    if (!token) {
+      token = await handleGoogleSignIn({ skipAutoSync: true });
+      if (!token) return;
+    }
+
+    setMigrationStep("migrating");
+    try {
+      const result = await executeMigrationToDrive({
+        accessToken: token,
+        analysis: migrationAnalysis,
+        onProgress: (current, total, quoteId) => {
+          setMigrationProgress({ current, total, quoteId });
+        },
+      });
+      setMigrationResult(result);
+      setHistoryList(result.finalQuotes);
+      setContactos(result.finalClients);
+      setSyncMeta(result.meta);
+      setSheetsWarning(result.sheetsWarning || null);
+      const allValidated = result.validated && result.clientsValidated;
+      setSyncStatus(allValidated ? "synced" : "error");
+      setDbSource("gdrive");
+      localStorage.setItem("one_db_source", "gdrive");
+      setMigrationStep("done");
+
+      if (allValidated) {
+        showNotification(
+          `Migración validada: ${result.actualDriveCount}/${result.expectedCount} cotizaciones y ${result.actualDriveClientsCount}/${result.expectedClientsCount} clientes confirmados en Drive.`,
+          "success"
+        );
+      } else {
+        showNotification(
+          `Migración con observaciones: faltan ${result.missingIds.length} cotización(es) y ${result.missingClientIds.length} cliente(s). Los orígenes anteriores siguen intactos.`,
+          "error"
+        );
+      }
+    } catch (err: any) {
+      if (err?.isAuthError) {
+        invalidateAccessToken();
+        setHasWorkspaceAccess(false);
+      }
+      setMigrationStep("analyzed");
+      showNotification(`Error durante la migración: ${err?.message || "Error de conexión"}`, "error");
+    }
+  };
+
+  // Resolución de Conflictos Multi-dispositivo (funciona tanto desde Guardar como desde Sincronizar)
+  const handleResolveConflictKeepLocal = async () => {
+    const localQuote = conflictModal.localQuote;
+    if (!localQuote) return;
+    setConflictModal({ open: false, localQuote: null, remoteQuote: null });
+    setLoading(true);
+    setSyncStatus("syncing");
+    try {
+      let token = getAccessToken();
+      if (!token) {
+        token = await handleGoogleSignIn({ skipAutoSync: true });
+      }
+      const result = await saveQuoteWithSync(localQuote, {
+        accessToken: token,
+        isOnline,
+        forceOverwrite: true,
+      });
+      setHistoryList(result.mergedQuotes);
+      setPendingSyncCount(readPendingQueue().length);
+      setSyncMeta(result.meta);
+      setSyncStatus(result.status === "conflict" ? "pending" : result.status);
+      setSheetsWarning(result.sheetsWarning || null);
+      if (result.status === "synced") {
+        setSyncErrorDetail(null);
+        if (editingQuoteId === localQuote.id) {
+          setEditingQuoteBaseUpdatedAt(result.savedQuote.updatedAt || null);
+          setEditingQuoteDriveFileId(result.savedQuote.driveFileId || null);
+        }
+        showNotification(`Versión local de ${localQuote.id} sobrescrita en Google Drive.`, "success");
+      } else {
+        setSyncErrorDetail(result.errorMessage || "No se pudo sobrescribir en Drive.");
+        showNotification(result.errorMessage || "No se pudo completar la sobrescritura.", "error");
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResolveConflictUseRemote = () => {
+    const remoteQuote = conflictModal.remoteQuote;
+    if (!remoteQuote) return;
+    const current = readLocalQuotes();
+    const idx = current.findIndex((q) => q.id === remoteQuote.id);
+    const syncedRemote: Cotizacion = { ...remoteQuote, syncState: "synced" };
+    const updated = [...current];
+    if (idx > -1) updated[idx] = syncedRemote;
+    else updated.unshift(syncedRemote);
+    writeLocalQuotes(updated);
+    removePendingOperation(remoteQuote.id);
+    setHistoryList(updated);
+    setPendingSyncCount(readPendingQueue().length);
+    setSyncStatus(readPendingQueue().length > 0 ? "pending" : "synced");
+    setSyncErrorDetail(null);
+    setConflictModal({ open: false, localQuote: null, remoteQuote: null });
+    handleCargarQuote(syncedRemote);
+    showNotification(`Se conservó la versión más reciente de Google Drive para ${remoteQuote.id}.`, "success");
+  };
+
+  const handleResolveConflictSaveAsNew = async () => {
+    const localQuote = conflictModal.localQuote;
+    const remoteQuote = conflictModal.remoteQuote;
+    if (!localQuote) return;
+    setConflictModal({ open: false, localQuote: null, remoteQuote: null });
+    setLoading(true);
+    setSyncStatus("syncing");
+    try {
+      // 1. Preserve remote version under the original ID so nothing is lost
+      const current = readLocalQuotes();
+      const updated = [...current];
+      if (remoteQuote) {
+        const idx = updated.findIndex((q) => q.id === remoteQuote.id);
+        const syncedRemote: Cotizacion = { ...remoteQuote, syncState: "synced" };
+        if (idx > -1) updated[idx] = syncedRemote;
+        else updated.unshift(syncedRemote);
+        writeLocalQuotes(updated);
+        removePendingOperation(remoteQuote.id);
+      }
+
+      // 2. Generate a new random ascending number (+1 to +3) for the local changes
+      const prefix = localQuote.prefix || cotizacionPrefix;
+      const newNumero = computeNextRandomQuoteNumber(prefix, updated, readLocalTombstones());
+      const nowIso = new Date().toISOString();
+      const newQuote: Cotizacion = {
+        ...localQuote,
+        id: `${prefix}${newNumero}`,
+        prefix,
+        numero: newNumero,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        driveFileId: undefined,
+        driveWebViewLink: undefined,
+        syncState: "pending",
+      };
+
+      let token = getAccessToken();
+      if (!token) {
+        token = await handleGoogleSignIn({ skipAutoSync: true });
+      }
+      const result = await saveQuoteWithSync(newQuote, {
+        accessToken: token,
+        isOnline,
+        forceOverwrite: true,
+      });
+      setHistoryList(result.mergedQuotes);
+      setPendingSyncCount(readPendingQueue().length);
+      setSyncMeta(result.meta);
+      setSyncStatus(result.status === "conflict" ? "pending" : result.status);
+      setSheetsWarning(result.sheetsWarning || null);
+      handleCargarQuote(result.savedQuote);
+      showNotification(
+        `Versión remota conservada (${remoteQuote?.id || localQuote.id}) y tus cambios guardados como nueva cotización ${newQuote.id}.`,
+        "success"
+      );
     } finally {
       setLoading(false);
     }
@@ -900,7 +1546,7 @@ export default function App() {
   };
 
   // Importar y restaurar respaldo desde archivo JSON en cualquier dispositivo
-  const handleImportBackupJson = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportBackupJson = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
 
@@ -985,14 +1631,14 @@ export default function App() {
 
   const handleCargarQuote = (selected: Cotizacion) => {
     if (selected.cliente) setCliente(selected.cliente);
-    if (selected.proyecto) setProyecto(selected.proyecto);
+    if (selected.proyecto !== undefined) setProyecto(selected.proyecto);
     if (selected.numero) setCotizacionNumero(selected.numero);
     if (selected.fecha) setFechaActual(selected.fecha);
     if (selected.prefix) setCotizacionPrefix(selected.prefix);
-    if (selected.observaciones) setObservaciones(selected.observaciones);
+    setObservaciones(selected.observaciones || "");
     if (selected.igvActivo !== undefined) setIgvActivo(selected.igvActivo);
     if (selected.items) setItems(selected.items);
-    
+
     // Load advanced customizer properties synced to this record
     setMoneda(selected.moneda || "S/");
     setDiscountPercentage(selected.discountPercentage !== undefined ? selected.discountPercentage : 0);
@@ -1012,63 +1658,251 @@ export default function App() {
     setEmisorEmail(selected.emisorEmail || "obedjoel@gmail.com");
     setEmisorDireccion(selected.emisorDireccion || "Leoncio Prado V7, Paucarpata");
     setTaxRate(selected.taxRate !== undefined ? selected.taxRate : 18);
+    setCurrentQuoteStatus(selected.status || "pendiente");
+
+    // Track existing quote identity so edits preserve its number, createdAt, and detect remote conflicts
+    setEditingQuoteId(selected.id);
+    setEditingQuoteCreatedAt(selected.createdAt || null);
+    setEditingQuoteBaseUpdatedAt(selected.updatedAt || selected.createdAt || null);
+    setEditingQuoteDriveFileId(selected.driveFileId || null);
 
     setHistoryOpen(false);
-    showNotification(`Cotización ${selected.id} cargada exitosamente.`, "success");
+    showNotification(`Cotización ${selected.id} cargada para edición (su número se conservará al guardar).`, "success");
   };
 
-  const handleDeleteQuote = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  // Enviar cotización a la Papelera (eliminación lógica + sincronización con Google Drive/Sheets)
+  const handleTrashQuote = (target: Cotizacion) => {
+    const id = target.id;
     triggerConfirm({
-      title: "Confirmar Eliminación",
-      description: `¿Está seguro de que desea eliminar permanentemente la cotización ${id}? Esta acción no se puede deshacer.`,
+      title: "Enviar a la Papelera",
+      description: `¿Deseas mover la cotización ${id} (${target.cliente?.nombre || "Sin cliente"}) a la papelera? Podrás restaurarla cuando lo necesites desde la ventana Papelera.`,
       isDanger: true,
-      confirmText: "Eliminar",
+      confirmText: "Enviar a papelera",
       onConfirm: async () => {
         try {
-          if (dbSource === "firebase") {
-            const db = getActiveFirebaseDb();
-            if (db) {
-              const docRef = doc(db, "cotizaciones", id);
-              await deleteDoc(docRef);
-            }
-            showNotification(`Cotización ${id} eliminada de Firestore Cloud.`, "info");
-            setHistoryList(prev => prev.filter(q => q.id !== id));
-            let offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-            offlineHist = offlineHist.filter((q: any) => q.id !== id);
-            localStorage.setItem("one_hist_checkpoint1", JSON.stringify(offlineHist));
-          } else if (dbSource === "offline" || dbSource === "gsheets") {
-            setHistoryList(prev => prev.filter(q => q.id !== id));
-            let offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-            offlineHist = offlineHist.filter((q: any) => q.id !== id);
-            localStorage.setItem("one_hist_checkpoint1", JSON.stringify(offlineHist));
-            showNotification(`Cotización ${id} eliminada del almacenamiento local.`, "info");
-          } else {
-            const { getIdToken } = await import("./googleAuth");
-            const token = await getIdToken();
-            const headers: Record<string, string> = {};
-            if (token) headers["Authorization"] = `Bearer ${token}`;
-
-            const res = await fetch(`/api/cotizaciones/${id}`, {
-              method: "DELETE",
-              headers
+          if (dbSource === "gdrive") {
+            setSyncStatus("syncing");
+            const res = await deleteQuoteWithSync(id, {
+              accessToken: getAccessToken(),
+              knownDriveFileId: target.driveFileId,
+              quoteSnapshot: target,
+              permanent: false,
+              isOnline,
             });
-            if (res.ok) {
-              showNotification(`Cotización ${id} eliminada de la base de datos.`, "info");
-              setHistoryList(prev => prev.filter(q => q.id !== id));
-              
-              let offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-              offlineHist = offlineHist.filter((q: any) => q.id !== id);
-              localStorage.setItem("one_hist_checkpoint1", JSON.stringify(offlineHist));
-            } else {
-              showNotification("No se pudo eliminar de la base de datos local.", "error");
+            setHistoryList(res.mergedQuotes);
+            setTrashedQuotes(res.trashedQuotes);
+            setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+            setSyncMeta(res.meta);
+            setSyncStatus(res.status);
+            setSheetsWarning(res.sheetsWarning || null);
+
+            if (editingQuoteId === id) {
+              setEditingQuoteId(null);
+              setEditingQuoteCreatedAt(null);
+              setEditingQuoteBaseUpdatedAt(null);
+              setEditingQuoteDriveFileId(null);
             }
+
+            if (res.authRequired) {
+              invalidateAccessToken();
+              setHasWorkspaceAccess(false);
+            }
+
+            if (res.status === "synced") {
+              showNotification(`Cotización ${id} enviada a la papelera y sincronizada con Drive.`, "info");
+            } else {
+              setSyncErrorDetail(res.errorMessage || "Movimiento a papelera pendiente de sincronizar.");
+              showNotification(
+                res.errorMessage || `Cotización ${id} enviada a la papelera (pendiente en Drive).`,
+                "info"
+              );
+            }
+          } else {
+            // Soft-delete uniformly into local Trash so user can always recover in any storage mode
+            const res = await deleteQuoteWithSync(id, {
+              accessToken: null,
+              knownDriveFileId: target.driveFileId,
+              quoteSnapshot: target,
+              permanent: false,
+              isOnline: false,
+            });
+            setHistoryList(res.mergedQuotes);
+            setTrashedQuotes(res.trashedQuotes);
+            if (dbSource === "firebase") {
+              const db = getActiveFirebaseDb();
+              if (db) await deleteDoc(doc(db, "cotizaciones", id)).catch(() => {});
+            } else if (dbSource === "server") {
+              const { getIdToken } = await import("./googleAuth");
+              const token = await getIdToken();
+              const headers: Record<string, string> = {};
+              if (token) headers["Authorization"] = `Bearer ${token}`;
+              await fetch(`/api/cotizaciones/${id}`, { method: "DELETE", headers }).catch(() => {});
+            }
+            showNotification(`Cotización ${id} movida a la papelera.`, "info");
           }
         } catch (err) {
           console.error(err);
-          showNotification("Error de conexión al intentar eliminar la cotización.", "error");
+          setSyncStatus("error");
+          showNotification("Error al mover la cotización a la papelera.", "error");
         }
+      },
+    });
+  };
+
+  // Restaurar cotización desde la Papelera (con toda su información original + sincronización)
+  const handleRestoreQuoteFromTrash = async (quoteId: string) => {
+    try {
+      setSyncStatus("syncing");
+      const res = await restoreQuoteFromTrashWithSync(quoteId, {
+        accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+        isOnline: dbSource === "gdrive" ? isOnline : false,
+      });
+      setHistoryList(res.mergedQuotes);
+      setTrashedQuotes(res.trashedQuotes);
+      setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+      setSyncMeta(res.meta);
+      setSyncStatus(res.status);
+      setSheetsWarning(res.sheetsWarning || null);
+      if (res.authRequired) {
+        invalidateAccessToken();
+        setHasWorkspaceAccess(false);
       }
+      showNotification(
+        res.status === "synced"
+          ? `Cotización ${quoteId} restaurada y sincronizada con Drive.`
+          : `Cotización ${quoteId} restaurada en el historial local.`,
+        "success"
+      );
+    } catch (err: any) {
+      setSyncStatus("error");
+      showNotification(`No se pudo restaurar la cotización: ${err?.message || "Error"}`, "error");
+    }
+  };
+
+  // Eliminación definitiva individual de una cotización desde la Papelera
+  const handlePermanentDeleteQuote = (entry: TrashedQuote) => {
+    triggerConfirm({
+      title: "Eliminar Cotización Definitivamente",
+      description: `¿Deseas eliminar de forma definitiva la cotización ${entry.id}? Esta acción no se puede deshacer y se sincronizará para que no reaparezca en otros dispositivos.`,
+      isDanger: true,
+      confirmText: "Eliminar definitivamente",
+      onConfirm: async () => {
+        try {
+          setSyncStatus("syncing");
+          const res = await permanentlyDeleteQuoteFromTrashWithSync(entry.id, {
+            accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+            isOnline: dbSource === "gdrive" ? isOnline : false,
+          });
+          setHistoryList(res.mergedQuotes);
+          setTrashedQuotes(res.trashedQuotes);
+          setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+          setSyncMeta(res.meta);
+          setSyncStatus(res.status);
+          if (res.authRequired) {
+            invalidateAccessToken();
+            setHasWorkspaceAccess(false);
+          }
+          showNotification(`Cotización ${entry.id} eliminada definitivamente.`, "info");
+        } catch (err: any) {
+          setSyncStatus("error");
+          showNotification(`Error al eliminar definitivamente: ${err?.message || "Error"}`, "error");
+        }
+      },
+    });
+  };
+
+  // Restaurar cliente desde la Papelera
+  const handleRestoreClientFromTrash = async (clientId: string) => {
+    try {
+      const res = await restoreClientFromTrashWithSync(clientId, {
+        accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+        isOnline: dbSource === "gdrive" ? isOnline : false,
+      });
+      setContactos(res.clients);
+      setTrashedClients(res.trashedClients);
+      setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+      setSyncMeta(res.meta);
+      if (res.authRequired) {
+        invalidateAccessToken();
+        setHasWorkspaceAccess(false);
+      }
+      showNotification(
+        `Cliente "${res.restoredClient?.nombre || "registro"}" restaurado en el directorio.`,
+        "success"
+      );
+    } catch (err: any) {
+      showNotification(`No se pudo restaurar el cliente: ${err?.message || "Error"}`, "error");
+    }
+  };
+
+  // Eliminación definitiva individual de un cliente desde la Papelera (nunca altera cotizaciones históricas)
+  const handlePermanentDeleteClient = (entry: TrashedClient) => {
+    triggerConfirm({
+      title: "Eliminar Cliente Definitivamente",
+      description: `¿Deseas eliminar de forma definitiva a "${entry.client.nombre}" de la papelera? Esta acción no se puede deshacer. Las cotizaciones históricas emitidas a este cliente permanecerán intactas.`,
+      isDanger: true,
+      confirmText: "Eliminar definitivamente",
+      onConfirm: async () => {
+        try {
+          const res = await permanentlyDeleteClientFromTrashWithSync(entry.id, {
+            accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+            isOnline: dbSource === "gdrive" ? isOnline : false,
+          });
+          setContactos(res.clients);
+          setTrashedClients(res.trashedClients);
+          setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+          setSyncMeta(res.meta);
+          if (res.authRequired) {
+            invalidateAccessToken();
+            setHasWorkspaceAccess(false);
+          }
+          showNotification(`Cliente "${entry.client.nombre}" eliminado definitivamente.`, "info");
+        } catch (err: any) {
+          showNotification(`Error al eliminar cliente definitivamente: ${err?.message || "Error"}`, "error");
+        }
+      },
+    });
+  };
+
+  // Vaciar Papelera (total o por categoría) con confirmación
+  const handleEmptyTrash = (scope: "all" | "quotes" | "clients") => {
+    const label =
+      scope === "quotes"
+        ? "todas las cotizaciones de la papelera"
+        : scope === "clients"
+          ? "todos los clientes de la papelera"
+          : "toda la papelera (cotizaciones y clientes)";
+    triggerConfirm({
+      title: "Vaciar Papelera",
+      description: `¿Estás seguro de que deseas eliminar de forma definitiva ${label}? Esta acción no se puede deshacer y se sincronizará entre tus dispositivos.`,
+      isDanger: true,
+      confirmText: "Vaciar definitivamente",
+      onConfirm: async () => {
+        try {
+          setSyncStatus("syncing");
+          const res = await emptyTrashWithSync({
+            scope,
+            accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+            isOnline: dbSource === "gdrive" ? isOnline : false,
+          });
+          setTrashedQuotes(res.trashedQuotes);
+          setTrashedClients(res.trashedClients);
+          setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+          setSyncMeta(res.meta);
+          setSyncStatus(res.status);
+          if (res.authRequired) {
+            invalidateAccessToken();
+            setHasWorkspaceAccess(false);
+          }
+          showNotification(
+            `Papelera vaciada (${res.purgedQuotesCount} cotización(es) y ${res.purgedClientsCount} cliente(s) eliminados definitivamente).`,
+            "info"
+          );
+        } catch (err: any) {
+          setSyncStatus("error");
+          showNotification(`Error al vaciar la papelera: ${err?.message || "Error"}`, "error");
+        }
+      },
     });
   };
 
@@ -1085,9 +1919,9 @@ export default function App() {
         const mm = String(today.getMonth() + 1).padStart(2, "0");
         const yyyy = today.getFullYear();
         const freshPrefix = `${yyyy}-${mm}-`;
-        const offlineHist: Cotizacion[] = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
+        const allKnown = historyList.length ? historyList : readLocalQuotes();
         setCotizacionPrefix(freshPrefix);
-        const resetNumero = getNextSuggestedInvoiceNumber(freshPrefix, offlineHist);
+        const resetNumero = computeNextRandomQuoteNumber(freshPrefix, allKnown, readLocalTombstones());
         const resetObs = "";
         const resetItems: CotizacionItem[] = [];
 
@@ -1098,7 +1932,12 @@ export default function App() {
         setItems(resetItems);
         setIgvActivo(true);
         setPreviewMode(false);
-        
+        setEditingQuoteId(null);
+        setEditingQuoteCreatedAt(null);
+        setEditingQuoteBaseUpdatedAt(null);
+        setEditingQuoteDriveFileId(null);
+        setCurrentQuoteStatus("pendiente");
+
         // Reset advanced customizations
         setMoneda("S/");
         setDiscountPercentage(0);
@@ -1121,7 +1960,7 @@ export default function App() {
         setTaxRate(18);
 
         localStorage.removeItem("one_estudio_autosave_checkpoint1");
-        showNotification("Editor restablecido.", "info");
+        showNotification(`Editor restablecido. Nueva cotización N° ${resetNumero}.`, "info");
       }
     });
   };
@@ -1532,10 +2371,10 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     handleOpenSalesModal(targetQuote);
   };
 
-  // 1. CIERRE DE VENTAS: Duplicar / Clonar Cotización existente con nuevo correlativo
+  // Duplicar / Clonar Cotización existente con nuevo correlativo aleatorio ascendente
   const handleCloneQuote = (sourceQuote?: Cotizacion) => {
-    const offlineHist = JSON.parse(localStorage.getItem("one_hist_checkpoint1") || "[]");
-    const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, offlineHist);
+    const knownQuotes = historyList.length ? historyList : readLocalQuotes();
+    const nextNum = computeNextRandomQuoteNumber(cotizacionPrefix, knownQuotes, readLocalTombstones());
 
     if (sourceQuote) {
       if (sourceQuote.cliente) setCliente({ ...sourceQuote.cliente });
@@ -1562,8 +2401,12 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     }
 
     setCotizacionNumero(nextNum);
+    setEditingQuoteId(null);
+    setEditingQuoteCreatedAt(null);
+    setEditingQuoteBaseUpdatedAt(null);
+    setEditingQuoteDriveFileId(null);
     setHistoryOpen(false);
-    showNotification(`¡Cotización clonada con éxito! Nuevo correlativo asignado: N° ${nextNum}.`, "success");
+    showNotification(`¡Cotización clonada con éxito! Nuevo correlativo aleatorio asignado: N° ${nextNum}.`, "success");
   };
 
   // Edit / Add / Remove row managers
@@ -1696,23 +2539,20 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     });
   };
 
-  const handleSaveContacto = () => {
+  const handleSaveContacto = async () => {
     if (!cliente.nombre.trim()) {
       showNotification("Ingrese una Empresa / Razón Social para poder guardarlo en el directorio.", "info");
       return;
     }
-    const existsIndex = contactos.findIndex(c => c.nombre.toLowerCase().trim() === cliente.nombre.toLowerCase().trim());
-    let updated;
-    if (existsIndex > -1) {
-      updated = [...contactos];
-      updated[existsIndex] = cliente;
-    } else {
-      updated = [cliente, ...contactos];
-    }
-    setContactos(updated);
-    localStorage.setItem("one_estudio_contactos", JSON.stringify(updated));
+    const res = await upsertClientWithSync(cliente, {
+      accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+      isOnline: dbSource === "gdrive" ? isOnline : false,
+    });
+    setContactos(res.clients);
+    setTrashedClients(res.trashedClients);
+    setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
 
-    // Also sync to cloud firestore if available
+    // Also mirror to legacy Firestore if configured (non-fatal)
     try {
       const db = getActiveFirebaseDb();
       if (db) {
@@ -1724,68 +2564,33 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     showNotification(`Cliente "${cliente.nombre}" guardado con éxito en el directorio.`, "success");
   };
 
-  const handleStartEditDirectorioCliente = (cont: ClientData) => {
-    const idx = contactos.indexOf(cont);
-    if (idx === -1) return;
-    setEditingDirectorioIndex(idx);
-    setNewDirectorioCliente({
-      nombre: cont.nombre || "",
-      ruc: cont.ruc || "",
-      contacto: cont.contacto || "",
-      telefono: cont.telefono || ""
+  const handleSaveDirectorioClient = async (
+    cleanedCliente: ClientData,
+    originalCliente?: ClientData | null
+  ) => {
+    const res = await upsertClientWithSync(cleanedCliente, {
+      previousClient: originalCliente,
+      accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+      isOnline: dbSource === "gdrive" ? isOnline : false,
     });
-    setNewDirectorioFormOpen(true);
-  };
+    setContactos(res.clients);
+    setTrashedClients(res.trashedClients);
+    setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
 
-  const handleCancelDirectorioForm = () => {
-    setEditingDirectorioIndex(null);
-    setNewDirectorioCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
-    setNewDirectorioFormOpen(false);
-  };
-
-  const handleAddNewDirectorioCliente = (loadIntoQuote: boolean = false) => {
-    const cleanedCliente: ClientData = {
-      nombre: newDirectorioCliente.nombre.trim(),
-      ruc: (newDirectorioCliente.ruc || "").trim(),
-      contacto: (newDirectorioCliente.contacto || "").trim(),
-      telefono: (newDirectorioCliente.telefono || "").trim()
-    };
-
-    if (!cleanedCliente.nombre) {
-      showNotification("Ingrese la Empresa / Razón Social para guardarlo.", "error");
-      return;
-    }
-
-    const isEditing = editingDirectorioIndex !== null && editingDirectorioIndex >= 0 && editingDirectorioIndex < contactos.length;
-    const originalCliente = isEditing ? contactos[editingDirectorioIndex] : null;
-    let updated: ClientData[];
-
-    if (isEditing) {
-      updated = [...contactos];
-      updated[editingDirectorioIndex] = cleanedCliente;
-    } else {
-      const existsIndex = contactos.findIndex(c => c.nombre.toLowerCase().trim() === cleanedCliente.nombre.toLowerCase());
-      if (existsIndex > -1) {
-        updated = [...contactos];
-        updated[existsIndex] = cleanedCliente;
-      } else {
-        updated = [cleanedCliente, ...contactos];
-      }
-    }
-
-    setContactos(updated);
-    localStorage.setItem("one_estudio_contactos", JSON.stringify(updated));
-
-    // Si el cliente editado es el mismo que está cargado actualmente en la cotización, sincronizarlo también
-    if (isEditing && originalCliente && cliente.nombre.toLowerCase().trim() === originalCliente.nombre.toLowerCase().trim()) {
+    // Si el cliente editado es el mismo que está cargado actualmente en el editor, actualizarlo
+    if (
+      originalCliente &&
+      cliente.nombre.toLowerCase().trim() === originalCliente.nombre.toLowerCase().trim()
+    ) {
       setCliente(cleanedCliente);
     }
 
+    // Legacy Firestore mirror (non-fatal)
     try {
       const db = getActiveFirebaseDb();
       if (db) {
         const cleanDocId = cleanedCliente.nombre.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60) || `cli_${Date.now()}`;
-        if (isEditing && originalCliente) {
+        if (originalCliente) {
           const oldDocId = originalCliente.nombre.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60);
           if (oldDocId && oldDocId !== cleanDocId) {
             deleteDoc(doc(db, "directorio_clientes", oldDocId)).catch(() => {});
@@ -1796,21 +2601,14 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     } catch (_) {}
 
     showNotification(
-      isEditing
+      originalCliente
         ? `Cliente "${cleanedCliente.nombre}" actualizado en el directorio.`
         : `Cliente "${cleanedCliente.nombre}" guardado en el directorio.`,
       "success"
     );
-
-    if (loadIntoQuote) {
-      setCliente(cleanedCliente);
-      setDirectoryModalOpen(false);
-      showNotification(`Cliente "${cleanedCliente.nombre}" cargado en la cotización.`, "success");
-    }
-    handleCancelDirectorioForm();
   };
 
-  const handleLoadSampleContactos = () => {
+  const handleLoadSampleContactos = async () => {
     const samples: ClientData[] = [
       {
         nombre: "INVERSIONES Y SERVICIOS GRAFICOS S.A.C.",
@@ -1831,28 +2629,39 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         telefono: "+51 997 789 123"
       }
     ];
-    const merged = [...contactos];
-    samples.forEach(s => {
-      if (!merged.some(c => c.nombre.toLowerCase().trim() === s.nombre.toLowerCase().trim())) {
-        merged.push(s);
+    let latestClients = contactos;
+    for (const s of samples) {
+      if (!latestClients.some(c => c.nombre.toLowerCase().trim() === s.nombre.toLowerCase().trim())) {
+        const res = await upsertClientWithSync(s, {
+          accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+          isOnline: dbSource === "gdrive" ? isOnline : false,
+        });
+        latestClients = res.clients;
+        setTrashedClients(res.trashedClients);
       }
-    });
-    setContactos(merged);
-    localStorage.setItem("one_estudio_contactos", JSON.stringify(merged));
+    }
+    setContactos(latestClients);
     showNotification("Clientes de ejemplo añadidos al directorio.", "success");
   };
 
+  // Vaciar directorio de clientes -> traslada todos los clientes a la Papelera (nunca toca cotizaciones históricas)
   const handleClearContactos = () => {
+    if (contactos.length === 0) return;
     triggerConfirm({
       title: "Vaciar Directorio de Clientes",
-      description: "¿Está seguro de que desea borrar de forma permanente todos los clientes de su directorio local? Esta acción no se puede deshacer.",
+      description: `Se moverán los ${contactos.length} cliente(s) del directorio a la Papelera. Podrás restaurarlos cuando lo necesites y tus cotizaciones históricas permanecerán intactas.`,
       isDanger: true,
-      confirmText: "Vaciar directorios",
-      onConfirm: () => {
-        setContactos([]);
-        localStorage.removeItem("one_estudio_contactos");
-        showNotification("Directorio de clientes vaciado.", "info");
-      }
+      confirmText: "Mover a papelera",
+      onConfirm: async () => {
+        const res = await moveClientsToTrashWithSync(contactos, {
+          accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+          isOnline: dbSource === "gdrive" ? isOnline : false,
+        });
+        setContactos(res.clients);
+        setTrashedClients(res.trashedClients);
+        setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+        showNotification("Todos los clientes fueron movidos a la papelera.", "info");
+      },
     });
   };
 
@@ -1862,26 +2671,25 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     showNotification(`Cliente "${cont.nombre}" cargado exitosamente en la cotización.`, "success");
   };
 
-  const handleDeleteSingleContacto = (contNombre: string) => {
-    const filtered = contactos.filter(c => c.nombre !== contNombre);
-    setContactos(filtered);
-    localStorage.setItem("one_estudio_contactos", JSON.stringify(filtered));
-    if (editingDirectorioIndex !== null) {
-      handleCancelDirectorioForm();
-    }
-    showNotification(`Cliente "${contNombre}" eliminado del directorio.`, "info");
+  // Eliminar cliente individual -> lo mueve a la Papelera (nunca altera cotizaciones históricas)
+  const handleTrashSingleContacto = (cont: ClientData) => {
+    triggerConfirm({
+      title: "Enviar Cliente a la Papelera",
+      description: `¿Deseas mover a "${cont.nombre}" a la papelera? Las cotizaciones históricas emitidas a este cliente no se verán afectadas.`,
+      isDanger: true,
+      confirmText: "Enviar a papelera",
+      onConfirm: async () => {
+        const res = await moveClientsToTrashWithSync([cont], {
+          accessToken: dbSource === "gdrive" ? getAccessToken() : null,
+          isOnline: dbSource === "gdrive" ? isOnline : false,
+        });
+        setContactos(res.clients);
+        setTrashedClients(res.trashedClients);
+        setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+        showNotification(`Cliente "${cont.nombre}" movido a la papelera.`, "info");
+      },
+    });
   };
-
-  const filteredContactos = contactos.filter(c => {
-    if (!directorySearch.trim()) return true;
-    const term = directorySearch.toLowerCase().trim();
-    return (
-      (c.nombre && c.nombre.toLowerCase().includes(term)) ||
-      (c.ruc && c.ruc.toLowerCase().includes(term)) ||
-      (c.contacto && c.contacto.toLowerCase().includes(term)) ||
-      (c.telefono && c.telefono.toLowerCase().includes(term))
-    );
-  });
 
   // Re-organize layout numbering safely inside render views
   const confirmedOrNotEmptyItems = items.filter(item => 
@@ -1981,62 +2789,182 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
       */}
       {!previewMode && (
         <div className="no-print print:hidden max-w-[900px] w-full mx-auto bg-slate-900 text-white rounded-xl shadow-md p-4 mb-5 border border-slate-800 animate-fade-in text-xs select-none">
-          <div className="flex flex-col gap-3.5">
-            {/* Header with live cloud status */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <Database className="w-4 h-4 text-[#2CB1C9] animate-pulse shrink-0" />
+          <div className="flex flex-col gap-3">
+            {/* Row 1: Header, Google Single-User Auth & Real Sync State */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Database className="w-4 h-4 text-[#2CB1C9] shrink-0" />
                 <span className="font-extrabold uppercase tracking-wider text-slate-200 text-[11px]">
-                  Base de Datos & Sincronización en la Nube
+                  Google Drive + Sheets • Sincronización
                 </span>
+
+                {/* Real 4-state Sync Badge */}
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    syncStatus === "synced"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                      : syncStatus === "syncing"
+                        ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
+                        : syncStatus === "error"
+                          ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                          : "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                  }`}
+                  title={
+                    syncMeta.lastSyncedAt
+                      ? `Última sincronización confirmada en Drive: ${new Date(syncMeta.lastSyncedAt).toLocaleString()}`
+                      : "Aún no se ha completado una sincronización con Google Drive"
+                  }
+                >
+                  {syncStatus === "synced" && <CheckCircle2 className="w-3 h-3" />}
+                  {syncStatus === "syncing" && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {syncStatus === "pending" && <Clock className="w-3 h-3" />}
+                  {syncStatus === "error" && <AlertTriangle className="w-3 h-3" />}
+                  <span>
+                    {syncStatus === "synced"
+                      ? "Sincronizado"
+                      : syncStatus === "syncing"
+                        ? "Sincronizando..."
+                        : syncStatus === "error"
+                          ? "Error de sincronización"
+                          : pendingSyncCount > 0
+                            ? `Pendiente (${pendingSyncCount})`
+                            : "Pendiente"}
+                  </span>
+                </span>
+
+                {!isOnline && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                    <WifiOff className="w-3 h-3" /> Sin conexión
+                  </span>
+                )}
               </div>
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1.5 bg-slate-950/90 px-3 py-1 rounded-full border border-slate-800 text-[10.5px] font-mono">
-                  <span className="text-slate-400">Canal:</span>
-                  {dbSource === "firebase" ? (
-                    <span className="text-cyan-400 flex items-center gap-1.5 font-bold">
-                      <span className="relative flex h-2 w-2">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-cyan-500"></span>
+
+              {/* Single-user Google Auth Controls */}
+              <div className="flex flex-wrap items-center gap-2">
+                {!authUser ? (
+                  <button
+                    type="button"
+                    disabled={isAuthenticating}
+                    onClick={() => handleGoogleSignIn()}
+                    className="bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 px-3 py-1.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer flex items-center gap-2 shadow-sm active:scale-95 disabled:opacity-60"
+                    title={`Iniciar sesión con Google (${AUTHORIZED_EMAIL}) para sincronizar con Drive y Sheets`}
+                  >
+                    {isAuthenticating ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
+                    ) : (
+                      <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                        <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+                        <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/>
+                        <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"/>
+                        <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+                      </svg>
+                    )}
+                    <span>Iniciar sesión con Google</span>
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 bg-slate-950/90 px-2.5 py-1 rounded-full border border-slate-700 text-[10.5px]">
+                      <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${hasWorkspaceAccess ? "text-emerald-400" : "text-amber-400"}`} />
+                      <span className="text-slate-200 font-semibold truncate max-w-[180px]" title={authUser.email}>
+                        {authUser.email}
                       </span>
-                      <span>Nube Firestore (Multi-dispositivo)</span>
-                    </span>
-                  ) : dbSource === "server" ? (
-                    <span className="text-emerald-400 flex items-center gap-1 font-bold">
-                      <Server className="w-3 h-3" /> API Servidor
-                    </span>
-                  ) : (
-                    <span className="text-amber-400 flex items-center gap-1 font-bold">
-                      <WifiOff className="w-3 h-3" /> Solo Dispositivo (Local)
-                    </span>
-                  )}
-                </div>
+                    </div>
+
+                    {!hasWorkspaceAccess && (
+                      <button
+                        type="button"
+                        disabled={isAuthenticating}
+                        onClick={() => handleGoogleSignIn({ forceConsent: false })}
+                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 rounded-lg font-black text-[10.5px] transition-all cursor-pointer flex items-center gap-1 shadow-sm disabled:opacity-60"
+                        title="Google requiere renovar el token OAuth para acceder a Drive y Sheets en esta sesión"
+                      >
+                        {isAuthenticating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Cloud className="w-3 h-3" />}
+                        <span>Autorizar Drive y Sheets</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleGoogleLogout}
+                      className="bg-slate-800 hover:bg-rose-600/80 text-slate-300 hover:text-white p-1.5 rounded-lg border border-slate-700 transition-all cursor-pointer"
+                      title="Cerrar sesión de Google"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* Persistence Mode Selectors & Global Action Tools */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Channel buttons */}
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-slate-400 text-[11px]">Modo de Guardado:</span>
-                <div className="inline-flex bg-slate-950 p-1 rounded-lg border border-slate-850">
+            {/* Real Error / Warning Banners (never hidden) */}
+            {(authError || syncErrorDetail || sheetsWarning) && (
+              <div className="space-y-1.5">
+                {authError && (
+                  <div className="bg-rose-950/70 border border-rose-500/40 text-rose-200 rounded-lg px-3 py-2 flex items-start justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{authError}</span>
+                    </div>
+                    <button type="button" onClick={() => setAuthError(null)} className="text-rose-300 hover:text-white cursor-pointer">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {syncErrorDetail && (
+                  <div className="bg-rose-950/60 border border-rose-500/35 text-rose-200 rounded-lg px-3 py-2 flex items-start justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{syncErrorDetail}</span>
+                    </div>
+                    <button type="button" onClick={() => setSyncErrorDetail(null)} className="text-rose-300 hover:text-white cursor-pointer">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {sheetsWarning && (
+                  <div className="bg-amber-950/60 border border-amber-500/40 text-amber-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-start gap-2 flex-1">
+                      <Table2 className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                      <span>{sheetsWarning}</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRebuildingSheets}
+                      onClick={handleRebuildSheetsIndex}
+                      className="bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 rounded font-black text-[10px] cursor-pointer shrink-0 disabled:opacity-50"
+                    >
+                      Reconstruir Sheets
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Row 2: Persistence Mode Selectors & Sync / Migration / Backup Tools */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              {/* Storage channel selector */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-slate-400 text-[10.5px]">Almacenamiento:</span>
+                <div className="inline-flex flex-wrap bg-slate-950 p-1 rounded-lg border border-slate-800">
                   <button
                     type="button"
                     onClick={() => {
-                      setDbSource("firebase");
-                      localStorage.setItem("one_db_source", "firebase");
-                      showNotification("Nube Firebase Firestore activa. Tus cotizaciones se sincronizan entre todos tus dispositivos.", "success");
+                      setDbSource("gdrive");
+                      localStorage.setItem("one_db_source", "gdrive");
+                      showNotification("Google Drive (principal) + Google Sheets (índice) activo.", "success");
                       fetchHistory();
                     }}
-                    className={`px-3 py-1.5 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] ${
-                      dbSource === "firebase"
-                        ? "bg-cyan-600 text-white shadow-sm"
+                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[10.5px] ${
+                      dbSource === "gdrive"
+                        ? "bg-[#2CB1C9] text-slate-950 shadow-sm"
                         : "text-slate-400 hover:text-white"
                     }`}
-                    title="Almacena en Google Cloud Firestore. Accesible desde cualquier dispositivo (celular, laptop, tablet)"
+                    title="Guarda cada cotización completa en Google Drive y actualiza el índice en Google Sheets"
                   >
                     <Cloud className="w-3.5 h-3.5" />
-                    <span>Nube Firestore</span>
+                    <span>Drive + Sheets</span>
                   </button>
 
                   <button
@@ -2044,69 +2972,128 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                     onClick={() => {
                       setDbSource("offline");
                       localStorage.setItem("one_db_source", "offline");
-                      showNotification("Modo Solo Dispositivo activo. Se guarda en la memoria de este navegador.", "info");
+                      showNotification("Modo Solo Dispositivo activo. Se guarda localmente en este navegador.", "info");
                     }}
-                    className={`px-3 py-1.5 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] ${
+                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[10.5px] ${
                       dbSource === "offline"
                         ? "bg-amber-600 text-white shadow-sm"
                         : "text-slate-400 hover:text-white"
                     }`}
-                    title="Guarda únicamente en este navegador (sin conexión a la nube)"
+                    title="Guarda únicamente en la memoria local de este navegador"
                   >
                     <WifiOff className="w-3.5 h-3.5" />
-                    <span>Solo Dispositivo</span>
+                    <span>Local</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => {
-                      setDbSource("server");
-                      localStorage.setItem("one_db_source", "server");
-                      showNotification("Servidor central API seleccionado.", "success");
+                      setDbSource("firebase");
+                      localStorage.setItem("one_db_source", "firebase");
+                      showNotification("Canal legado Firestore seleccionado (solo lectura/respaldo).", "info");
                       fetchHistory();
                     }}
-                    className={`px-3 py-1.5 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] ${
-                      dbSource === "server"
-                        ? "bg-emerald-600 text-white shadow-sm"
-                        : "text-slate-400 hover:text-white"
+                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1 text-[10.5px] ${
+                      dbSource === "firebase"
+                        ? "bg-slate-700 text-cyan-300 shadow-sm"
+                        : "text-slate-500 hover:text-slate-300"
                     }`}
-                    title="Guarda a través de los servicios API del servidor"
+                    title="Acceso al historial legado en Firestore"
                   >
-                    <Server className="w-3.5 h-3.5" />
-                    <span>Servidor API</span>
+                    <span>Firestore</span>
                   </button>
                 </div>
               </div>
 
-              {/* Multi-device sync & Backup tools */}
+              {/* Multi-device sync, Rebuild Sheets, Migration & Backup tools */}
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={handleSyncCloudAndLocal}
-                  disabled={loading}
-                  className="bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/40 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[11px] disabled:opacity-50"
-                  title="Sincronizar y unificar cotizaciones entre el dispositivo y la nube"
+                  onClick={() => handleSyncCloudAndLocal()}
+                  disabled={loading || syncStatus === "syncing"}
+                  className="bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 border border-cyan-500/50 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px] disabled:opacity-50"
+                  title="Sincronizar cotizaciones locales y pendientes con Google Drive y Google Sheets"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  <span>Sincronizar Nube ↔ Local</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncStatus === "syncing" ? "animate-spin" : ""}`} />
+                  <span>Sincronizar{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ""}</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={handleRebuildSheetsIndex}
+                  disabled={isRebuildingSheets}
+                  className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px] disabled:opacity-50"
+                  title="Reconstruir la hoja índice en Google Sheets a partir de los JSON guardados en Google Drive"
+                >
+                  <Table2 className={`w-3.5 h-3.5 ${isRebuildingSheets ? "animate-pulse" : ""}`} />
+                  <span>Reconstruir Sheets</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOpenMigrationWizard}
+                  className="bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px]"
+                  title="Detectar historial y clientes existentes (Local, Firestore, Servidor, Drive), descargar respaldo y migrar sin perder datos"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Migrar</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrashInitialTab("quotes");
+                    setTrashModalOpen(true);
+                  }}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px]"
+                  title="Abrir Papelera de Cotizaciones y Clientes"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Papelera{trashedTotalCount > 0 ? ` (${trashedTotalCount})` : ""}</span>
+                </button>
+
+                {syncMeta.driveFolderUrl && (
+                  <a
+                    href={syncMeta.driveFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold flex items-center gap-1 text-[10.5px]"
+                    title="Abrir carpeta ONE Estudio Gráfico - Cotizaciones en Google Drive"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Drive</span>
+                  </a>
+                )}
+
+                {syncMeta.spreadsheetUrl && (
+                  <a
+                    href={syncMeta.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold flex items-center gap-1 text-[10.5px]"
+                    title="Abrir hoja índice de cotizaciones en Google Sheets"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Sheets</span>
+                  </a>
+                )}
 
                 <button
                   type="button"
                   onClick={handleExportBackupJson}
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[11px]"
-                  title="Descargar copia de seguridad física de todas las cotizaciones y clientes en archivo JSON"
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
+                  title="Descargar copia de seguridad física en archivo JSON"
                 >
                   <Download className="w-3.5 h-3.5 text-slate-300" />
-                  <span>Respaldo JSON</span>
+                  <span className="hidden sm:inline">JSON</span>
                 </button>
 
-                <label 
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[11px]"
-                  title="Restaurar o transferir cotizaciones desde un archivo de respaldo JSON"
+                <label
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
+                  title="Restaurar cotizaciones desde un archivo de respaldo JSON"
                 >
                   <Upload className="w-3.5 h-3.5 text-slate-300" />
-                  <span>Restaurar JSON</span>
+                  <span className="hidden sm:inline">Importar</span>
                   <input
                     type="file"
                     accept=".json"
@@ -2118,66 +3105,95 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 <button
                   type="button"
                   onClick={handleExportCsv}
-                  className="bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[11px]"
-                  title="Descargar reporte consolidado de cotizaciones en formato CSV compatible con Excel"
+                  className="bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
+                  title="Descargar reporte consolidado en formato CSV para Excel"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  <span>Excel (CSV)</span>
+                  <span className="hidden sm:inline">CSV</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setShowDbSettings(!showDbSettings)}
                   className="bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-slate-200 p-1.5 rounded-lg border border-slate-800 transition-all cursor-pointer"
-                  title="Ajustes técnicos de conexión"
+                  title="Ajustes técnicos avanzados"
                 >
                   <Settings className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* Informative helper note */}
-            <div className="bg-slate-950/50 border border-slate-850 rounded-lg p-2.5 flex items-start gap-2 text-[10.5px] leading-relaxed text-slate-350">
-              <span className="text-cyan-400 font-bold shrink-0 mt-0.5">ℹ️</span>
-              <p>
-                {dbSource === "firebase" ? (
-                  <>
-                    <strong className="text-cyan-300 font-semibold">Nube Firestore Activa: </strong> 
-                    Cada cotización que guardes se almacena en tiempo real en Google Cloud Firestore y en la memoria de este navegador. Puedes acceder a tu cotizador desde tu teléfono móvil, tablet u otra computadora y tus cotizaciones estarán disponibles.
-                  </>
+            {/* Compact status summary note */}
+            <div className="bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-300">
+              <p className="leading-snug">
+                {dbSource === "gdrive" ? (
+                  hasWorkspaceAccess ? (
+                    <>
+                      <strong className="text-cyan-300">Drive + Sheets activo:</strong> cada cotización se guarda como JSON completo en la carpeta <em className="text-slate-100">ONE Estudio Gráfico - Cotizaciones</em> y se indexa en Google Sheets.
+                    </>
+                  ) : authUser ? (
+                    <>
+                      <strong className="text-amber-300">Sesión activa sin permiso temporal de Drive:</strong> haz clic en <em className="text-amber-200">Autorizar Drive y Sheets</em> para sincronizar con la nube. Tus cambios locales siguen protegidos.
+                    </>
+                  ) : (
+                    <>
+                      <strong className="text-slate-200">Trabajo local protegido:</strong> inicia sesión con <span className="font-mono text-cyan-300">{AUTHORIZED_EMAIL}</span> para sincronizar entre dispositivos usando Google Drive y Google Sheets.
+                    </>
+                  )
                 ) : dbSource === "offline" ? (
                   <>
-                    <strong className="text-amber-300 font-semibold">Modo Local: </strong> 
-                    Las cotizaciones se conservan exclusivamente en la memoria de este navegador. Usa el botón <em className="text-slate-200">"Sincronizar Nube ↔ Local"</em> o <em className="text-slate-200">"Respaldo JSON"</em> para respaldar tus datos en la nube o en un archivo.
+                    <strong className="text-amber-300">Modo Solo Dispositivo:</strong> las cotizaciones se guardan únicamente en este navegador hasta que cambies a Drive + Sheets y sincronices.
                   </>
                 ) : (
                   <>
-                    <strong className="text-emerald-300 font-semibold">Servidor Central: </strong> 
-                    Las cotizaciones se procesan a través de los servicios del servidor web.
+                    <strong className="text-slate-200">Canal legado ({dbSource}):</strong> usa <em className="text-amber-300">Migrar</em> para transferir tu historial a Google Drive y Google Sheets con respaldo previo.
                   </>
                 )}
               </p>
+              {syncMeta.lastSyncedAt && (
+                <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                  Últ. sync: {new Date(syncMeta.lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                </span>
+              )}
             </div>
 
-            {/* Advanced connection panel (optional for advanced users) */}
+            {/* Advanced connection panel (legacy Firestore & Server fallback settings) */}
             {showDbSettings && (
-              <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 animate-fade-in mt-1 space-y-2">
-                <div className="flex items-center justify-between">
+              <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 animate-fade-in mt-1 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-extrabold text-[#2CB1C9] uppercase text-[10px] tracking-wider">
-                    Configuración Avanzada de Firestore Cloud
+                    Ajustes Técnicos & Canales Legados
                   </span>
-                  <span className="text-[9px] text-slate-400 font-mono">
-                    Proyecto: {defaultFirebaseConfig.projectId}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDbSource("server");
+                        localStorage.setItem("one_db_source", "server");
+                        showNotification("Canal legado Servidor API seleccionado.", "info");
+                        fetchHistory();
+                      }}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                        dbSource === "server"
+                          ? "bg-emerald-600 text-white border-emerald-500"
+                          : "bg-slate-900 text-slate-400 border-slate-700 hover:text-white"
+                      }`}
+                    >
+                      Usar Servidor API (Legado)
+                    </button>
+                    <span className="text-[9.5px] text-slate-400 font-mono">
+                      Cuenta: {AUTHORIZED_EMAIL} • Proyecto: {defaultFirebaseConfig.projectId}
+                    </span>
+                  </div>
                 </div>
-                <p className="text-slate-450 leading-normal text-[10px]">
-                  La aplicación viene preconfigurada para conectarse directamente a la nube Firestore sin requerir autenticación manual. Si deseas usar un proyecto personalizado propio, puedes ingresar el JSON aquí:
+                <p className="text-slate-400 leading-normal text-[10px]">
+                  Configuración opcional de Firestore (usada solo si deseas leer o migrar desde un proyecto Firebase personalizado):
                 </p>
                 <textarea
                   value={firebaseConfigStr}
                   onChange={(e) => setFirebaseConfigStr(e.target.value)}
                   placeholder={`{\n  "apiKey": "${defaultFirebaseConfig.apiKey}",\n  "projectId": "${defaultFirebaseConfig.projectId}",\n  "authDomain": "${defaultFirebaseConfig.authDomain}"\n}`}
-                  className="w-full h-20 bg-slate-900 border border-slate-800 rounded p-2 text-slate-200 font-mono text-[10px] focus:outline-none focus:border-[#2CB1C9]"
+                  className="w-full h-16 bg-slate-900 border border-slate-800 rounded p-2 text-slate-200 font-mono text-[10px] focus:outline-none focus:border-[#2CB1C9]"
                 />
                 <div className="flex justify-end gap-2">
                   <button
@@ -2187,11 +3203,11 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       localStorage.removeItem("one_firebase_config_keys");
                       firestoreInstanceDb = null;
                       firebaseInstanceApp = null;
-                      showNotification("Restablecido a las credenciales predeterminadas de la nube.", "info");
+                      showNotification("Restablecido a la configuración predeterminada.", "info");
                     }}
                     className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1 rounded font-semibold text-[10px] cursor-pointer"
                   >
-                    Restablecer Predeterminadas
+                    Restablecer
                   </button>
                   <button
                     type="button"
@@ -2205,21 +3221,19 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                         localStorage.setItem("one_firebase_config_keys", JSON.stringify(parsed));
                         firestoreInstanceDb = null;
                         firebaseInstanceApp = null;
-                        
                         const testDb = getActiveFirebaseDb();
                         if (testDb) {
-                          showNotification("¡Conexión inicializada con tu Firestore Cloud!", "success");
-                          fetchHistory();
+                          showNotification("Configuración personalizada de Firestore guardada.", "success");
                         } else {
                           showNotification("Error de inicialización. Verifica los valores.", "error");
                         }
-                      } catch (je) {
+                      } catch {
                         showNotification("Formato JSON inválido. Revisa las comillas y comas.", "error");
                       }
                     }}
                     className="bg-[#2CB1C9] hover:bg-[#2CB1C9]/80 text-slate-950 px-3 py-1 rounded font-black text-[10px] cursor-pointer uppercase transition-all"
                   >
-                    Guardar Personalizada
+                    Guardar Config
                   </button>
                 </div>
               </div>
@@ -2300,11 +3314,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   </button>
                   <button 
                     type="button"
-                    onClick={() => {
-                      setDirectorySearch("");
-                      handleCancelDirectorioForm();
-                      setDirectoryModalOpen(true);
-                    }}
+                    onClick={() => setDirectoryModalOpen(true)}
                     className="text-[10px] font-black uppercase bg-[#040D16] hover:bg-slate-850 text-[#2CB1C9] border-2 border-[#2CB1C9] px-3 py-1.5 rounded-md transition-all cursor-pointer shadow-sm flex items-center gap-1.5 active:scale-95 ring-1 ring-[#2CB1C9]/30"
                     title="Abrir directorio para elegir un cliente y cargar sus datos en 1 clic"
                   >
@@ -2319,7 +3329,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       type="button"
                       onClick={handleClearContactos}
                       className="text-[10px] font-extrabold uppercase bg-rose-50 hover:bg-rose-100 text-rose-700 px-2 py-1.5 rounded-md transition-all cursor-pointer"
-                      title="Borrar directorio guardado localmente"
+                      title="Mover todos los clientes del directorio a la papelera"
                     >
                       🗑️ Vaciar
                     </button>
@@ -2359,11 +3369,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 </div>
                 <button 
                   type="button"
-                  onClick={() => {
-                    setDirectorySearch("");
-                    handleCancelDirectorioForm();
-                    setDirectoryModalOpen(true);
-                  }}
+                  onClick={() => setDirectoryModalOpen(true)}
                   className="text-[10.5px] font-black text-[#2CB1C9] hover:underline flex items-center gap-1 cursor-pointer uppercase tracking-wider"
                 >
                   <span>Abrir catálogo de clientes</span>
@@ -2871,8 +3877,17 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         =========================================================== 
       */}
       {!previewMode && (
-        <div className="no-print print:hidden max-w-[900px] w-full mx-auto mt-6 flex flex-wrap items-center justify-end gap-2.5 px-1 pb-10">
-          
+        <div className="no-print print:hidden max-w-[900px] w-full mx-auto mt-6 flex flex-wrap items-center justify-between gap-2.5 px-1 pb-10">
+          <div className="flex items-center gap-2">
+            {editingQuoteId && (
+              <span className="inline-flex items-center gap-1.5 bg-cyan-50 text-cyan-800 border border-cyan-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
+                <Edit2 className="w-3 h-3" />
+                <span>Editando {editingQuoteId}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 ml-auto">
           <button 
             type="button"
             onClick={handleLimpiarTodo}
@@ -2895,12 +3910,16 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
 
           <button 
             type="button"
-            onClick={handleSaveToDatabase}
+            onClick={() => handleSaveToDatabase()}
             className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-700/10 uppercase"
-            title="Guardar cotización en la nube Firestore y localmente"
+            title={
+              editingQuoteId
+                ? `Actualizar cotización ${editingQuoteId} en Google Drive y Google Sheets sin cambiar su número`
+                : "Guardar cotización en Google Drive, Google Sheets y copia local"
+            }
           >
             <Check className="w-3.5 h-3.5" />
-            <span>Guardar DB</span>
+            <span>{editingQuoteId ? "Actualizar" : "Guardar DB"}</span>
           </button>
 
           <button 
@@ -2936,456 +3955,67 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
             <span>Descargar PDF</span>
           </button>
 
-        </div>
-      )}
-
-      {/* HISTORIAL MODAL (Matches user's dialog design but styled clean) */}
-      {historyOpen && (
-        <div className="no-print print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[2px] p-4 transition-all animate-fade-in">
-          <div className="bg-white rounded-xl shadow-2xl max-w-xl w-full flex flex-col overflow-hidden max-h-[80vh] border border-slate-200">
-            
-            {/* Modal header */}
-            <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between bg-[#040D16] text-white">
-              <div className="flex items-center gap-2 select-none">
-                <History className="w-4.5 h-4.5 text-[#2CB1C9]" />
-                <h3 className="text-xs font-extrabold uppercase tracking-wider">Historial de Cotizaciones</h3>
-              </div>
-              <button 
-                onClick={() => setHistoryOpen(false)}
-                className="text-slate-400 hover:text-white transition-all cursor-pointer p-1"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Modal List Body */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 min-h-[250px]">
-              {loadingHistory ? (
-                <div className="flex flex-col items-center justify-center py-12 gap-2 text-slate-400">
-                  <RefreshCw className="w-8 h-8 text-[#2CB1C9] animate-spin" />
-                  <span className="text-xs font-bold uppercase tracking-wider">Cargando base de datos...</span>
-                </div>
-              ) : historyList.length === 0 ? (
-                <div className="text-center py-12 px-6 border border-dashed border-slate-200 bg-white rounded-lg text-slate-400 space-y-2 select-none">
-                  <Eye className="w-8 h-8 text-slate-300 mx-auto" />
-                  <p className="text-xs font-bold uppercase">No se encontraron registros</p>
-                  <p className="text-[10px] text-slate-400 leading-normal">Cree y confirme una cotización, luego presione "Guardar DB".</p>
-                </div>
-              ) : (
-                historyList.map((q) => (
-                  <div 
-                    key={q.id}
-                    onClick={() => handleCargarQuote(q)}
-                    className="bg-white p-4 rounded-lg border border-slate-200 hover:border-[#2CB1C9] transition-all flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 cursor-pointer shadow-sm group"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-black text-[#2CB1C9]">{q.id}</span>
-                        <span className="text-[9px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-bold">{q.fecha}</span>
-                      </div>
-                      <h4 className="text-xs font-bold text-slate-800 leading-normal">
-                        {q.cliente?.nombre || "(Sin Razón Social)"}
-                      </h4>
-                      {q.proyecto && (
-                        <p className="text-[10px] text-slate-400 font-medium">Proyecto: {q.proyecto}</p>
-                      )}
-                      <p className="text-[10px] text-[#2CB1C9]/90 font-sans font-bold pt-0.5">
-                        {q.items?.filter(i => i.producto.trim())?.length || 0} ítems • Total S/ {(q.total || 0).toFixed(2)}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto self-stretch sm:self-center justify-end">
-                      <div className="text-right shrink-0 mr-1">
-                        <span className="text-[8px] uppercase font-bold text-slate-400 block tracking-tight select-none">Total</span>
-                        <span className="text-xs font-extrabold text-slate-850 font-sans">S/ {(q.total || 0).toFixed(2)}</span>
-                      </div>
-
-                      {/* Estado Pipeline */}
-                      <span className={`text-[8.5px] font-extrabold px-2 py-0.5 rounded-full select-none ${
-                        q.status === 'aprobada' ? 'bg-emerald-100 text-emerald-800' :
-                        q.status === 'rechazada' ? 'bg-rose-100 text-rose-800' :
-                        'bg-amber-100 text-amber-800'
-                      }`}>
-                        {q.status === 'aprobada' ? '🟢 Aprobada' : q.status === 'rechazada' ? '🔴 Cancelada' : '🟡 Pendiente'}
-                      </span>
-
-                      {/* Botón Descargar PDF */}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDownloadDirectPDF(q);
-                        }}
-                        className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-all cursor-pointer flex items-center gap-1 text-[10.5px] font-bold border border-slate-250"
-                        title={`Descargar PDF: ${getFullQuotationFilename(q.prefix, q.numero)}.pdf`}
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">PDF</span>
-                      </button>
-
-                      {/* Botón Clonar / Duplicar */}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleCloneQuote(q);
-                        }}
-                        className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition-all cursor-pointer flex items-center gap-1 text-[10.5px] font-bold border border-slate-250"
-                        title="Clonar como nueva cotización con nuevo correlativo"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Clonar</span>
-                      </button>
-
-                      {/* Botón Eliminar */}
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteQuote(q.id, e)}
-                        className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-md transition-all cursor-pointer border border-transparent hover:border-rose-200"
-                        title="Eliminar registro"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* Modal actions close */}
-            <div className="p-4 bg-slate-100 border-t border-slate-200 flex justify-end select-none">
-              <button
-                onClick={() => setHistoryOpen(false)}
-                className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-extrabold rounded text-xs transition-colors cursor-pointer uppercase tracking-wider"
-              >
-                Cerrar
-              </button>
-            </div>
-
           </div>
         </div>
       )}
 
-      {/* 
-        ===========================================================
-        MODAL DIRECTORIO DE CLIENTES (MOSTRAR DIRECTORIO)
-        =========================================================== 
-      */}
-      {directoryModalOpen && (
-        <div className="no-print print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-[3px] p-3 sm:p-4 transition-all animate-fade-in font-sans">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full flex flex-col overflow-hidden max-h-[90vh] border border-slate-200">
-            
-            {/* Modal Header */}
-            <div className="p-4 sm:p-5 border-b border-slate-800 bg-[#040D16] text-white flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-[#2CB1C9]/20 text-[#2CB1C9] rounded-lg border border-[#2CB1C9]/30">
-                  <Users className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
-                    <span>Directorio de Clientes</span>
-                    <span className="text-[10px] font-bold bg-[#2CB1C9] text-[#040D16] px-2 py-0.5 rounded-full">
-                      {contactos.length} {contactos.length === 1 ? "cliente" : "clientes"}
-                    </span>
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Elige un cliente para cargar automáticamente su Razón Social, RUC, contacto y teléfono.
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (newDirectorioFormOpen && editingDirectorioIndex === null) {
-                      handleCancelDirectorioForm();
-                    } else {
-                      setEditingDirectorioIndex(null);
-                      setNewDirectorioCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
-                      setNewDirectorioFormOpen(true);
-                    }
-                  }}
-                  className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1"
-                  title="Agregar un nuevo cliente directamente al directorio"
-                >
-                  <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                  <span>{newDirectorioFormOpen && editingDirectorioIndex === null ? "Cerrar Formulario" : "Nuevo Cliente"}</span>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    setDirectoryModalOpen(false);
-                    handleCancelDirectorioForm();
-                  }}
-                  className="text-slate-400 hover:text-white transition-all cursor-pointer p-1.5 rounded-lg hover:bg-white/10"
-                  title="Cerrar directorio"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
+      {/* REDESIGNED HISTORIAL DE COTIZACIONES MODAL */}
+      <HistoryModal
+        isOpen={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        quotations={historyList}
+        isLoading={loadingHistory}
+        syncStatus={syncStatus}
+        pendingSyncCount={pendingSyncCount}
+        trashedQuotesCount={trashedQuotesCount}
+        onSyncNow={() => handleSyncCloudAndLocal()}
+        onOpenTrash={() => {
+          setHistoryOpen(false);
+          setTrashInitialTab("quotes");
+          setTrashModalOpen(true);
+        }}
+        onOpenQuote={handleCargarQuote}
+        onCloneQuote={handleCloneQuote}
+        onDownloadPdf={(q) => {
+          setHistoryOpen(false);
+          handleDownloadDirectPDF(q);
+        }}
+        onTrashQuote={handleTrashQuote}
+        formatCurrency={formatCurrency}
+      />
 
-            {/* In-Modal Quick New / Edit Client Form */}
-            {newDirectorioFormOpen && (
-              <div className={`p-4 bg-slate-900 text-white border-b animate-fade-in space-y-3 ${editingDirectorioIndex !== null ? 'border-amber-500/60' : 'border-slate-800'}`}>
-                <div className="flex items-center justify-between">
-                  <h4 className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${editingDirectorioIndex !== null ? 'text-amber-400' : 'text-[#2CB1C9]'}`}>
-                    {editingDirectorioIndex !== null ? (
-                      <>
-                        <Edit2 className="w-3.5 h-3.5" />
-                        <span>Editar Cliente del Directorio</span>
-                      </>
-                    ) : (
-                      <span>+ Registrar Nuevo Cliente en Directorio</span>
-                    )}
-                  </h4>
-                  <span className="text-[10px] text-slate-400">
-                    {editingDirectorioIndex !== null ? "Corrige los datos y guarda los cambios" : "Completa los campos deseados"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                  <div>
-                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Empresa / Razón Social *</label>
-                    <input
-                      type="text"
-                      placeholder="Ej. Mi Cliente S.A.C."
-                      value={newDirectorioCliente.nombre}
-                      onChange={(e) => setNewDirectorioCliente({ ...newDirectorioCliente, nombre: e.target.value })}
-                      className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-white placeholder:text-slate-500 focus:border-[#2CB1C9] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">RUC / DNI</label>
-                    <input
-                      type="text"
-                      placeholder="Ej. 20601234567"
-                      value={newDirectorioCliente.ruc}
-                      onChange={(e) => setNewDirectorioCliente({ ...newDirectorioCliente, ruc: e.target.value })}
-                      className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-white placeholder:text-slate-500 focus:border-[#2CB1C9] focus:outline-none font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Nombre de Contacto</label>
-                    <input
-                      type="text"
-                      placeholder="Ej. Juan Pérez"
-                      value={newDirectorioCliente.contacto}
-                      onChange={(e) => setNewDirectorioCliente({ ...newDirectorioCliente, contacto: e.target.value })}
-                      className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-white placeholder:text-slate-500 focus:border-[#2CB1C9] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Teléfono / WhatsApp</label>
-                    <input
-                      type="text"
-                      placeholder="Ej. +51 991 234 567"
-                      value={newDirectorioCliente.telefono}
-                      onChange={(e) => setNewDirectorioCliente({ ...newDirectorioCliente, telefono: e.target.value })}
-                      className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-white placeholder:text-slate-500 focus:border-[#2CB1C9] focus:outline-none"
-                    />
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={handleCancelDirectorioForm}
-                    className="px-3 py-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAddNewDirectorioCliente(false)}
-                    className={`font-bold text-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                      editingDirectorioIndex !== null
-                        ? "bg-amber-500 hover:bg-amber-400 text-slate-950 font-black"
-                        : "bg-slate-700 hover:bg-slate-600 text-white"
-                    }`}
-                  >
-                    {editingDirectorioIndex !== null ? "Guardar Cambios" : "Solo Guardar en Directorio"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAddNewDirectorioCliente(true)}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs px-4 py-1.5 rounded-lg transition-colors cursor-pointer shadow-sm"
-                  >
-                    {editingDirectorioIndex !== null ? "Guardar y Cargar en Cotización" : "Guardar y Elegir para Cotización"}
-                  </button>
-                </div>
-              </div>
-            )}
+      {/* REDESIGNED DIRECTORIO DE CLIENTES MODAL */}
+      <DirectoryModal
+        isOpen={directoryModalOpen}
+        onClose={() => setDirectoryModalOpen(false)}
+        clients={contactos}
+        trashedClientsCount={trashedClientsCount}
+        onSelectClient={handleSelectContacto}
+        onSaveClient={handleSaveDirectorioClient}
+        onTrashClient={handleTrashSingleContacto}
+        onClearDirectory={handleClearContactos}
+        onSeedExamples={handleLoadSampleContactos}
+        onOpenTrash={() => {
+          setDirectoryModalOpen(false);
+          setTrashInitialTab("clients");
+          setTrashModalOpen(true);
+        }}
+      />
 
-            {/* Search Input Bar */}
-            <div className="p-3.5 bg-slate-100 border-b border-slate-200">
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input 
-                  type="text" 
-                  placeholder="Buscar por Empresa / Razón Social, RUC, Contacto o Teléfono..."
-                  value={directorySearch}
-                  onChange={(e) => setDirectorySearch(e.target.value)}
-                  className="w-full text-xs pl-9 pr-8 py-2.5 bg-white border border-slate-300 rounded-lg focus:border-[#2CB1C9] focus:outline-none transition-all placeholder:text-slate-400 font-medium font-sans"
-                  autoFocus
-                />
-                {directorySearch && (
-                  <button 
-                    type="button" 
-                    onClick={() => setDirectorySearch("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs p-1 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Client List */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-slate-50 min-h-[220px]">
-              {contactos.length === 0 ? (
-                <div className="text-center py-10 px-6 border border-dashed border-slate-200 bg-white rounded-xl text-slate-400 space-y-3 select-none">
-                  <Users className="w-12 h-12 text-slate-300 mx-auto" />
-                  <div>
-                    <p className="text-xs font-bold text-slate-700 uppercase">Directorio Vacío</p>
-                    <p className="text-[11px] text-slate-500 max-w-sm mx-auto mt-1">
-                      Aún no tienes clientes guardados en el directorio. Puedes agregar tu primer cliente o cargar ejemplos para probar.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setNewDirectorioFormOpen(true)}
-                      className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-3.5 py-2 rounded-lg cursor-pointer transition-all shadow-sm flex items-center gap-1.5"
-                    >
-                      <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                      <span>Registrar Primer Cliente</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleLoadSampleContactos}
-                      className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs px-3 py-2 rounded-lg cursor-pointer transition-all"
-                    >
-                      Cargar Clientes de Ejemplo
-                    </button>
-                  </div>
-                </div>
-              ) : filteredContactos.length === 0 ? (
-                <div className="text-center py-10 px-4 text-slate-400 space-y-2 select-none">
-                  <p className="text-xs font-semibold">No se encontraron clientes con "{directorySearch}"</p>
-                  <button 
-                    type="button"
-                    onClick={() => setDirectorySearch("")}
-                    className="text-[11px] text-[#2CB1C9] hover:underline font-bold cursor-pointer"
-                  >
-                    Limpiar filtro de búsqueda
-                  </button>
-                </div>
-              ) : (
-                filteredContactos.map((cont, cIdx) => {
-                  const isBeingEdited = editingDirectorioIndex !== null && contactos[editingDirectorioIndex] === cont;
-                  return (
-                  <div 
-                    key={cIdx}
-                    onClick={() => handleSelectContacto(cont)}
-                    className={`bg-white border rounded-xl p-3.5 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 group cursor-pointer ${
-                      isBeingEdited
-                        ? "border-amber-400 ring-2 ring-amber-400/25 shadow-md"
-                        : "border-slate-200 hover:border-[#2CB1C9] hover:shadow-md"
-                    }`}
-                  >
-                    <div className="space-y-1.5 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-black text-xs text-slate-900 group-hover:text-[#2CB1C9] transition-colors">
-                          🏢 {cont.nombre}
-                        </span>
-                        {cont.ruc && (
-                          <span className="bg-slate-100 text-slate-700 font-mono text-[10px] font-bold px-2 py-0.5 rounded border border-slate-200">
-                            RUC: {cont.ruc}
-                          </span>
-                        )}
-                        {isBeingEdited && (
-                          <span className="bg-amber-100 text-amber-800 text-[9.5px] font-black px-2 py-0.5 rounded uppercase">
-                            Editando
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 font-medium">
-                        {cont.contacto && (
-                          <span className="flex items-center gap-1">
-                            👤 <strong>Contacto:</strong> {cont.contacto}
-                          </span>
-                        )}
-                        {cont.telefono && (
-                          <span className="flex items-center gap-1 text-emerald-700 font-semibold">
-                            📞 {cont.telefono}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectContacto(cont)}
-                        className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 text-xs font-black px-3.5 py-2 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 shadow-sm active:scale-95"
-                        title="Cargar todos los datos de este cliente en la cotización actual"
-                      >
-                        <Check className="w-3.5 h-3.5 stroke-[3]" />
-                        <span>Elegir Cliente</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleStartEditDirectorioCliente(cont)}
-                        className="text-amber-600 hover:text-amber-800 hover:bg-amber-50 p-2 rounded-lg transition-all cursor-pointer border border-transparent hover:border-amber-200"
-                        title="Editar nombre, RUC, contacto o teléfono del cliente"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteSingleContacto(cont.nombre)}
-                        className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 p-2 rounded-lg transition-all cursor-pointer"
-                        title="Eliminar este cliente del directorio"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Modal Footer */}
-            <div className="p-3.5 bg-slate-100 border-t border-slate-200 flex items-center justify-between select-none">
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-slate-500 font-medium">
-                  Mostrando {filteredContactos.length} de {contactos.length} clientes
-                </span>
-                {contactos.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={handleLoadSampleContactos}
-                    className="text-[10.5px] font-bold text-[#2CB1C9] hover:underline cursor-pointer"
-                  >
-                    + Ejemplos
-                  </button>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setDirectoryModalOpen(false);
-                  handleCancelDirectorioForm();
-                }}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer uppercase tracking-wider"
-              >
-                Cerrar
-              </button>
-            </div>
-
-          </div>
-        </div>
-      )}
+      {/* REDESIGNED PAPELERA (RECYCLE BIN) MODAL */}
+      <TrashModal
+        isOpen={trashModalOpen}
+        initialTab={trashInitialTab}
+        onClose={() => setTrashModalOpen(false)}
+        trashedQuotes={trashedQuotes}
+        trashedClients={trashedClients}
+        onRestoreQuote={handleRestoreQuoteFromTrash}
+        onPermanentDeleteQuote={handlePermanentDeleteQuote}
+        onRestoreClient={handleRestoreClientFromTrash}
+        onPermanentDeleteClient={handlePermanentDeleteClient}
+        onEmptyTrash={handleEmptyTrash}
+        formatCurrency={formatCurrency}
+      />
 
       {/* 
         ===========================================================
@@ -3592,8 +4222,335 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         </div>
       )}
 
-      {/* 
-        ===========================================================
+      {/* MODAL RESOLUCIÓN DE CONFLICTOS MULTI-DISPOSITIVO */}
+      {conflictModal.open && conflictModal.localQuote && conflictModal.remoteQuote && (
+        <div className="no-print print:hidden fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] p-4 animate-fade-in font-sans">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden border border-slate-200">
+            <div className="p-4 sm:p-5 bg-amber-950 text-white flex items-center justify-between border-b border-amber-800">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <div>
+                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider">
+                    Conflicto Detectado: {conflictModal.localQuote.id}
+                  </h3>
+                  <p className="text-[11px] text-amber-200 mt-0.5">
+                    Esta cotización fue modificada desde otro dispositivo en Google Drive. Elige cómo resolver sin perder datos.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConflictModal({ open: false, localQuote: null, remoteQuote: null })}
+                className="text-amber-300 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 text-xs">
+              <div className="bg-white rounded-xl p-3.5 border border-cyan-200 space-y-1.5">
+                <span className="text-[10px] font-black uppercase text-cyan-700">Tu versión local</span>
+                <p className="font-bold text-slate-800">{conflictModal.localQuote.cliente?.nombre || "(Sin cliente)"}</p>
+                <p className="text-[11px] text-slate-600">
+                  {conflictModal.localQuote.items?.length || 0} ítem(s) • {conflictModal.localQuote.moneda || "S/"} {(conflictModal.localQuote.total || 0).toFixed(2)}
+                </p>
+                <p className="text-[10px] text-slate-400 font-mono">
+                  Modif.: {conflictModal.localQuote.updatedAt ? new Date(conflictModal.localQuote.updatedAt).toLocaleString() : "—"}
+                </p>
+              </div>
+
+              <div className="bg-white rounded-xl p-3.5 border border-emerald-200 space-y-1.5">
+                <span className="text-[10px] font-black uppercase text-emerald-700">Versión en Google Drive</span>
+                <p className="font-bold text-slate-800">{conflictModal.remoteQuote.cliente?.nombre || "(Sin cliente)"}</p>
+                <p className="text-[11px] text-slate-600">
+                  {conflictModal.remoteQuote.items?.length || 0} ítem(s) • {conflictModal.remoteQuote.moneda || "S/"} {(conflictModal.remoteQuote.total || 0).toFixed(2)}
+                </p>
+                <p className="text-[10px] text-slate-400 font-mono">
+                  Modif.: {conflictModal.remoteQuote.updatedAt ? new Date(conflictModal.remoteQuote.updatedAt).toLocaleString() : "—"}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 bg-white border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleResolveConflictUseRemote}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+              >
+                Conservar versión de Drive
+              </button>
+              <button
+                type="button"
+                onClick={handleResolveConflictSaveAsNew}
+                className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+              >
+                Guardar local con nuevo número
+              </button>
+              <button
+                type="button"
+                onClick={handleResolveConflictKeepLocal}
+                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+              >
+                Sobrescribir en Drive
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL ASISTENTE DE MIGRACIÓN SEGURA A GOOGLE DRIVE + SHEETS */}
+      {migrationModalOpen && (
+        <div className="no-print print:hidden fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] p-4 animate-fade-in font-sans">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200">
+            <div className="p-4 sm:p-5 bg-[#040D16] text-white flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <Database className="w-5 h-5 text-[#2CB1C9]" />
+                <div>
+                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider">
+                    Migración Segura a Google Drive + Sheets
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Detecta todas tus fuentes, respalda antes de migrar y mantiene intacto el origen anterior.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMigrationModalOpen(false)}
+                className="text-slate-400 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 bg-slate-50 space-y-4 text-xs">
+              {migrationStep === "scanning" && (
+                <div className="flex flex-col items-center justify-center py-12 gap-3 text-slate-500">
+                  <Loader2 className="w-8 h-8 text-[#2CB1C9] animate-spin" />
+                  <p className="font-bold uppercase tracking-wider">Analizando LocalStorage, Firestore, Servidor y Drive...</p>
+                </div>
+              )}
+
+              {migrationAnalysis && (migrationStep === "analyzed" || migrationStep === "migrating") && (
+                <>
+                  {/* Source counts — Quotations */}
+                  <div className="space-y-1.5">
+                    <h4 className="font-bold uppercase text-[10.5px] tracking-wider text-slate-500">
+                      Cotizaciones detectadas por origen
+                    </h4>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Local</span>
+                        <span className="text-lg font-black text-slate-800 tabular-nums">{migrationAnalysis.counts.local}</span>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Firestore</span>
+                        <span className="text-lg font-black text-cyan-700 tabular-nums">{migrationAnalysis.counts.firestore}</span>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Servidor</span>
+                        <span className="text-lg font-black text-slate-700 tabular-nums">{migrationAnalysis.counts.server}</span>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Ya en Drive</span>
+                        <span className="text-lg font-black text-emerald-600 tabular-nums">{migrationAnalysis.counts.drive}</span>
+                      </div>
+                      <div className="bg-[#040D16] text-white p-3 rounded-lg border border-slate-800 text-center">
+                        <span className="text-[10px] font-bold uppercase text-cyan-300 block">Únicas</span>
+                        <span className="text-lg font-black text-white tabular-nums">{migrationAnalysis.expectedFinalQuotes.length}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Source counts — Client Directory */}
+                  <div className="space-y-1.5">
+                    <h4 className="font-bold uppercase text-[10.5px] tracking-wider text-slate-500">
+                      Directorio de clientes detectado (one_estudio_contactos)
+                    </h4>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Local</span>
+                        <span className="text-base font-black text-slate-800 tabular-nums">{migrationAnalysis.clientCounts.local}</span>
+                      </div>
+                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Firestore</span>
+                        <span className="text-base font-black text-cyan-700 tabular-nums">{migrationAnalysis.clientCounts.firestore}</span>
+                      </div>
+                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Ya en Drive</span>
+                        <span className="text-base font-black text-emerald-600 tabular-nums">{migrationAnalysis.clientCounts.drive}</span>
+                      </div>
+                      <div className="bg-[#040D16] text-white p-2.5 rounded-lg border border-slate-800 text-center">
+                        <span className="text-[10px] font-bold uppercase text-cyan-300 block">Únicos</span>
+                        <span className="text-base font-black text-white tabular-nums">{migrationAnalysis.expectedFinalClients.length}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Duplicates & differences report */}
+                  <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+                    <h4 className="font-black uppercase text-[11px] text-slate-700">
+                      Auditoría de Duplicados y Protección de Datos Locales
+                    </h4>
+                    <p className="text-slate-600">
+                      Cotizaciones duplicadas: <strong>{migrationAnalysis.duplicateIds.length}</strong> · Diferencias de contenido: <strong>{migrationAnalysis.differences.length}</strong> · Cotizaciones por subir: <strong>{migrationAnalysis.toImportToDrive.length}</strong> · Clientes por incorporar: <strong>{migrationAnalysis.clientsToImportCount}</strong>.
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Regla de protección: se crea automáticamente una copia de seguridad interna verificable de <code className="font-mono">one_hist_checkpoint1</code> y <code className="font-mono">one_estudio_contactos</code> antes de migrar. Nunca se sobrescriben registros más recientes ni se eliminan orígenes anteriores.
+                    </p>
+                    {migrationAnalysis.differences.length > 0 && (
+                      <div className="max-h-36 overflow-y-auto mt-2 divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                        {migrationAnalysis.differences.map((diff) => (
+                          <div key={diff.id} className="p-2 text-[11px] flex flex-wrap items-center justify-between gap-2 bg-amber-50/40">
+                            <span className="font-mono font-bold text-slate-800">{diff.id}</span>
+                            <span className="text-slate-600">{diff.summary}</span>
+                            <span className="font-bold text-emerald-700">Ganadora: {diff.winnerSource}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Step 1: Backup */}
+                  <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h4 className="font-black text-slate-800">Paso 1: Respaldo completo previo</h4>
+                      <p className="text-[11px] text-slate-500">
+                        Descarga todas las cotizaciones crudas, directorio de clientes, papelera y eliminaciones en JSON antes de importar.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadPreMigrationBackup}
+                      className={`px-3.5 py-2 rounded-lg font-bold text-xs cursor-pointer flex items-center gap-1.5 ${
+                        migrationBackupDownloaded
+                          ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                          : "bg-slate-800 hover:bg-slate-900 text-white"
+                      }`}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{migrationBackupDownloaded ? "Respaldo descargado ✓" : "Descargar Respaldo JSON"}</span>
+                    </button>
+                  </div>
+
+                  {/* Progress indicator when migrating */}
+                  {migrationStep === "migrating" && (
+                    <div className="bg-cyan-50 border border-cyan-200 rounded-xl p-4 flex items-center gap-3">
+                      <Loader2 className="w-5 h-5 text-cyan-700 animate-spin shrink-0" />
+                      <div>
+                        <p className="font-bold text-cyan-900">
+                          Importando cotizaciones y clientes a Google Drive y reconstruyendo Sheets...
+                        </p>
+                        {migrationProgress && (
+                          <p className="text-[11px] text-cyan-700 font-mono">
+                            {migrationProgress.current} de {migrationProgress.total} ({migrationProgress.quoteId})
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {migrationStep === "done" && migrationResult && (
+                <div className="space-y-3">
+                  <div
+                    className={`rounded-xl p-4 border ${
+                      migrationResult.validated && migrationResult.clientsValidated
+                        ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+                        : "bg-rose-50 border-rose-300 text-rose-900"
+                    }`}
+                  >
+                    <h4 className="font-black text-sm flex items-center gap-2">
+                      {migrationResult.validated && migrationResult.clientsValidated ? (
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="w-5 h-5 text-rose-600" />
+                      )}
+                      <span>
+                        {migrationResult.validated && migrationResult.clientsValidated
+                          ? "Migración Validada Correctamente"
+                          : "Migración con Observaciones — Requiere Revisión"}
+                      </span>
+                    </h4>
+                    <p className="text-xs mt-1 tabular-nums">
+                      Cotizaciones confirmadas en Drive: <strong>{migrationResult.actualDriveCount} / {migrationResult.expectedCount}</strong> · Subidas: <strong>{migrationResult.importedCount}</strong> · Filas en Sheets: <strong>{migrationResult.sheetsRowCount}</strong>.
+                    </p>
+                    <p className="text-xs mt-1 tabular-nums">
+                      Clientes confirmados en Drive: <strong>{migrationResult.actualDriveClientsCount} / {migrationResult.expectedClientsCount}</strong> · Incorporados: <strong>{migrationResult.importedClientsCount}</strong>.
+                    </p>
+                    <p className="text-[11px] mt-1.5 opacity-80">
+                      Copia de seguridad local verificada ({new Date(migrationResult.safetySnapshotCreatedAt).toLocaleString("es-PE")}). Tus registros anteriores permanecen intactos.
+                    </p>
+                    {migrationResult.missingIds.length > 0 && (
+                      <p className="text-[11px] font-mono mt-2 text-rose-700">
+                        Cotizaciones faltantes en Drive: {migrationResult.missingIds.join(", ")}
+                      </p>
+                    )}
+                    {migrationResult.missingClientIds.length > 0 && (
+                      <p className="text-[11px] font-mono mt-1 text-rose-700">
+                        Clientes faltantes en Drive: {migrationResult.missingClientIds.join(", ")}
+                      </p>
+                    )}
+                    {migrationResult.sheetsWarning && (
+                      <p className="text-[11px] mt-2 text-amber-800 font-semibold">
+                        Aviso de Sheets: {migrationResult.sheetsWarning}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {migrationResult.meta.driveFolderUrl && (
+                      <a
+                        href={migrationResult.meta.driveFolderUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Abrir carpeta en Google Drive</span>
+                      </a>
+                    )}
+                    {migrationResult.meta.spreadsheetUrl && (
+                      <a
+                        href={migrationResult.meta.spreadsheetUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5"
+                      >
+                        <Table2 className="w-3.5 h-3.5" />
+                        <span>Abrir índice en Google Sheets</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setMigrationModalOpen(false)}
+                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-lg text-xs cursor-pointer"
+              >
+                Cerrar
+              </button>
+
+              {migrationStep === "analyzed" && migrationAnalysis && (
+                <button
+                  type="button"
+                  onClick={handleRunMigration}
+                  className="px-5 py-2 bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black rounded-lg text-xs cursor-pointer uppercase tracking-wider flex items-center gap-1.5"
+                >
+                  <Cloud className="w-4 h-4" />
+                  <span>Importar {migrationAnalysis.expectedFinalQuotes.length} cotización(es) a Drive + Sheets</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* CUSTOM CONFIRMATION DIALOG (Protects against iframe sandbox blocking of confirm()) */}
       {confirmModal.open && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4 transition-all animate-fade-in font-sans">
