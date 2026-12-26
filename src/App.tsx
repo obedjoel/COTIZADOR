@@ -10,7 +10,11 @@ import {
 import html2canvas from "html2canvas-pro";
 import { Cotizacion, CotizacionItem, ClientData, SyncMetadata, SyncStatus, TrashedQuote, TrashedClient } from "./types";
 import { downloadQuotationPdf, printQuotationPdf } from "./pdf/quotationPdfService";
-import { getQuotationBaseFilename, type PdfIssuerDefaults } from "./pdf/quotationPdfUtils";
+import {
+  getQuotationBaseFilename,
+  getQuotationPdfFilename,
+  type PdfIssuerDefaults,
+} from "./pdf/quotationPdfUtils";
 import logoOne from "./logoONEtransparente.png";
 import {
   AUTHORIZED_EMAIL,
@@ -2221,9 +2225,14 @@ export default function App() {
     });
   };
 
-  // Nomenclatura oficial dinámica: ONE COTIZACIÓN AAAA-MM-XXXXX
-  const getFullQuotationFilename = (prefix = cotizacionPrefix, numero = cotizacionNumero) => {
-    return getQuotationBaseFilename(prefix, numero);
+  // Nomenclatura oficial dinámica: COTIZACION AAAA-MM-XXXXX NOMBRE DE LA EMPRESA
+  const getFullQuotationFilename = (
+    prefix = cotizacionPrefix,
+    numero = cotizacionNumero,
+    clientName: string | null | undefined = cliente.nombre,
+    fallbackId?: string
+  ) => {
+    return getQuotationBaseFilename(prefix, numero, fallbackId, clientName);
   };
 
   const getCurrentIssuerDefaults = (): Partial<PdfIssuerDefaults> => ({
@@ -2254,8 +2263,7 @@ export default function App() {
     }
 
     setLoading(true);
-    const baseName = getQuotationBaseFilename(quoteForPdf.prefix, quoteForPdf.numero, quoteForPdf.id);
-    const pdfFilename = `${baseName}.pdf`;
+    const pdfFilename = getQuotationPdfFilename(quoteForPdf);
     showNotification(`Generando "${pdfFilename}"...`, "info");
 
     try {
@@ -2285,8 +2293,8 @@ export default function App() {
     }
 
     setLoading(true);
-    const baseName = getQuotationBaseFilename(quoteForPrint.prefix, quoteForPrint.numero, quoteForPrint.id);
-    showNotification(`Preparando impresión de "${baseName}.pdf"...`, "info");
+    const pdfFilename = getQuotationPdfFilename(quoteForPrint);
+    showNotification(`Preparando impresión de "${pdfFilename}"...`, "info");
 
     try {
       await printQuotationPdf(quoteForPrint, {
@@ -2399,8 +2407,8 @@ export default function App() {
     const validItems = qItems.filter(i => i.producto && i.producto.trim() !== "");
     const qNum = targetQuote ? targetQuote.numero : cotizacionNumero;
     const qPrefix = targetQuote ? targetQuote.prefix : cotizacionPrefix;
-    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum);
     const qCliente = targetQuote ? targetQuote.cliente : cliente;
+    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum, qCliente?.nombre, targetQuote?.id);
     const qProyecto = targetQuote ? targetQuote.proyecto : proyecto;
     const qFecha = targetQuote ? targetQuote.fecha : fechaActual;
     const qTotal = targetQuote ? targetQuote.total : total;
@@ -2502,7 +2510,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
     const qCliente = targetQuote ? targetQuote.cliente : cliente;
     const qNum = targetQuote ? targetQuote.numero : cotizacionNumero;
     const qPrefix = targetQuote ? targetQuote.prefix : cotizacionPrefix;
-    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum);
+    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum, qCliente?.nombre, targetQuote?.id);
 
     const messageToSend = customMsg || salesCustomMessage || generateSalesMessage("formal", targetQuote);
 
@@ -2524,11 +2532,6 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
 
   // 1. CIERRE DE VENTAS: Descargar PDF oficial y abrir WhatsApp en 1 Clic
   const handleDownloadAndOpenWhatsApp = async (targetQuote?: Cotizacion | null, customMsg?: string, customPhone?: string) => {
-    const qNum = targetQuote ? targetQuote.numero : cotizacionNumero;
-    const qPrefix = targetQuote ? targetQuote.prefix : cotizacionPrefix;
-    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum);
-    const pdfFilename = `${fullNomenclature}.pdf`;
-
     // 1. Descargar el archivo PDF con la nomenclatura requerida
     const success = await handleDownloadDirectPDF(targetQuote);
     if (!success) {
@@ -2543,9 +2546,10 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
 
   // 1. CIERRE DE VENTAS: Envío por correo electrónico
   const handleSendEmail = (targetQuote?: Cotizacion | null, customMsg?: string) => {
+    const qCliente = targetQuote ? targetQuote.cliente : cliente;
     const qNum = targetQuote ? targetQuote.numero : cotizacionNumero;
     const qPrefix = targetQuote ? targetQuote.prefix : cotizacionPrefix;
-    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum);
+    const fullNomenclature = getFullQuotationFilename(qPrefix, qNum, qCliente?.nombre, targetQuote?.id);
 
     const subject = encodeURIComponent(`Cotización: ${fullNomenclature} - ONE estudio gráfico`);
     const body = encodeURIComponent(customMsg || salesCustomMessage || generateSalesMessage("formal", targetQuote));

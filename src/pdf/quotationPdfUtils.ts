@@ -104,24 +104,56 @@ export function getQuotationCode(prefix?: string, numero?: string, fallbackId?: 
 }
 
 /**
+ * Normalizes a client/company name for safe cross-platform PDF filenames:
+ * - Uppercase (preserving Spanish letters and accents)
+ * - Removes illegal filename characters (/ \ : * ? " < > |)
+ * - Preserves readable single spaces between words
+ * - Falls back to `SIN CLIENTE` when empty
+ */
+export function sanitizePdfClientName(clientName?: string | null): string {
+  const raw = typeof clientName === "string" ? clientName : "";
+  const cleaned = raw
+    .replace(/[/\\:]+/g, " ")
+    .replace(/[*?"<>|\u0000-\u001F]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleUpperCase("es-PE");
+  return cleaned || "SIN CLIENTE";
+}
+
+/**
  * Returns the official base filename without extension:
- * `ONE COTIZACIÓN AAAA-MM-XXXXX`
+ * `COTIZACION AAAA-MM-XXXXX NOMBRE DE LA EMPRESA`
  */
 export function getQuotationBaseFilename(
   prefix?: string,
   numero?: string,
-  fallbackId?: string
+  fallbackId?: string,
+  clientName?: string | null
 ): string {
-  const code = getQuotationCode(prefix, numero, fallbackId);
-  return `ONE COTIZACIÓN ${code}`;
+  const code = getQuotationCode(prefix, numero, fallbackId)
+    .replace(/[/\\:*?"<>|\u0000-\u001F]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const safeClient = sanitizePdfClientName(clientName);
+  return `COTIZACION ${code} ${safeClient}`;
 }
 
 /**
  * Returns the official PDF filename:
- * `ONE COTIZACIÓN AAAA-MM-XXXXX.pdf`
+ * `COTIZACION AAAA-MM-XXXXX NOMBRE DE LA EMPRESA.pdf`
  */
-export function getQuotationPdfFilename(quote: Pick<Cotizacion, "id" | "prefix" | "numero">): string {
-  return `${getQuotationBaseFilename(quote.prefix, quote.numero, quote.id)}.pdf`;
+export function getQuotationPdfFilename(
+  quote: Pick<Cotizacion, "id" | "prefix" | "numero"> & {
+    cliente?: Partial<Pick<Cotizacion["cliente"], "nombre">> | null;
+  }
+): string {
+  return `${getQuotationBaseFilename(
+    quote.prefix,
+    quote.numero,
+    quote.id,
+    quote.cliente?.nombre
+  )}.pdf`;
 }
 
 /**
@@ -171,8 +203,13 @@ export function normalizeQuoteForPdf(
   const lastDash = code.lastIndexOf("-");
   const prefix = lastDash >= 0 ? code.slice(0, lastDash + 1) : quote.prefix || "";
   const numero = lastDash >= 0 ? code.slice(lastDash + 1) : quote.numero || "00001";
-  const baseFilename = `ONE COTIZACIÓN ${code}`;
-  const pdfFilename = `${baseFilename}.pdf`;
+  const baseFilename = getQuotationBaseFilename(
+    quote.prefix,
+    quote.numero,
+    quote.id,
+    quote.cliente?.nombre
+  );
+  const pdfFilename = getQuotationPdfFilename(quote);
 
   const rawItems: CotizacionItem[] = Array.isArray(quote.items) ? quote.items : [];
   const validItems: NormalizedPdfItem[] = rawItems

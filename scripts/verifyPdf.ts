@@ -189,7 +189,10 @@ async function runTests() {
 
   const res1 = await renderAndParseQuote(quote1);
   assertCommonA4Invariants(res1.parsed, "Caso 1");
-  assert.equal(res1.normalized.pdfFilename, "ONE COTIZACIÓN 2026-12-00001.pdf");
+  assert.equal(
+    res1.normalized.pdfFilename,
+    "COTIZACION 2026-12-00001 CONSTRUCTORA SAN JOSÉ & COMPAÑÍA S.A.C..pdf"
+  );
   assert.equal(res1.parsed.numPages, 1, "Caso 1 debe caber en 1 página A4");
   assert.ok(res1.parsed.fullText.includes("2026-12-00001"));
   assert.ok(res1.parsed.fullText.includes("Constructora San José & Compañía S.A.C."));
@@ -440,7 +443,10 @@ async function runTests() {
 
   const res6 = await renderAndParseQuote(historicalQuote);
   assertCommonA4Invariants(res6.parsed, "Caso 6");
-  assert.equal(getQuotationPdfFilename(historicalQuote), "ONE COTIZACIÓN 2025-11-00042.pdf");
+  assert.equal(
+    getQuotationPdfFilename(historicalQuote),
+    "COTIZACION 2025-11-00042 CLÍNICA DENTAL SONRISAS E.I.R.L..pdf"
+  );
   assert.equal(res6.normalized.code, "2025-11-00042");
   assert.ok(res6.parsed.fullText.includes("2025-11-00042"));
   assert.ok(!res6.parsed.fullText.includes("2025-11-2025-11-"), "No debe duplicar el prefijo");
@@ -450,7 +456,50 @@ async function runTests() {
     `  ✓ Caso 6 (historial directo + prefijo normalizado): "${res6.normalized.pdfFilename}", ${res6.parsed.numPages} pág. A4, datos íntegros.`
   );
 
-  console.log("\n✅ TODAS LAS PRUEBAS DE GENERACIÓN PDF PASARON EXITOSAMENTE (6/6).");
+  // -------------------------------------------------------------------------
+  // CASO 7: Nomenclatura PDF centralizada (mayúsculas, caracteres inválidos y SIN CLIENTE)
+  // -------------------------------------------------------------------------
+  assert.equal(
+    getQuotationPdfFilename({
+      id: "2026-11-00248",
+      prefix: "2026-11-",
+      numero: "00248",
+      cliente: { nombre: "Total Energies" },
+    }),
+    "COTIZACION 2026-11-00248 TOTAL ENERGIES.pdf"
+  );
+  assert.equal(
+    getQuotationPdfFilename({
+      id: "2026-11-00248",
+      prefix: "2026-11-",
+      numero: "00248",
+      cliente: { nombre: '  Total / Energies: "Perú" * <Sur> | ? \\  ' },
+    }),
+    "COTIZACION 2026-11-00248 TOTAL ENERGIES PERÚ SUR.pdf"
+  );
+  assert.equal(
+    getQuotationPdfFilename({
+      id: "2026-11-00248",
+      prefix: "2026-11-",
+      numero: "00248",
+      cliente: { nombre: "   " },
+    }),
+    "COTIZACION 2026-11-00248 SIN CLIENTE.pdf"
+  );
+  assert.equal(
+    getQuotationPdfFilename({
+      id: "2026-11-00248",
+      prefix: "2026-11-",
+      numero: "2026-11-00248",
+      cliente: undefined,
+    }),
+    "COTIZACION 2026-11-00248 SIN CLIENTE.pdf"
+  );
+  console.log(
+    '  ✓ Caso 7 (nomenclatura PDF): "COTIZACION 2026-11-00248 TOTAL ENERGIES.pdf", sanitización de caracteres y "SIN CLIENTE" verificados.'
+  );
+
+  console.log("\n✅ TODAS LAS PRUEBAS DE GENERACIÓN PDF PASARON EXITOSAMENTE (7/7).");
 }
 
 runTests().catch((err) => {
