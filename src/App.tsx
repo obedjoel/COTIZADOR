@@ -8,8 +8,9 @@ import {
   Users, Search, LogOut, ShieldCheck, FolderOpen, Table2, AlertTriangle
 } from "lucide-react";
 import html2canvas from "html2canvas-pro";
-import jsPDF from "jspdf";
 import { Cotizacion, CotizacionItem, ClientData, SyncMetadata, SyncStatus, TrashedQuote, TrashedClient } from "./types";
+import { downloadQuotationPdf, printQuotationPdf } from "./pdf/quotationPdfService";
+import { getQuotationBaseFilename, type PdfIssuerDefaults } from "./pdf/quotationPdfUtils";
 import logoOne from "./logoONEtransparente.png";
 import {
   AUTHORIZED_EMAIL,
@@ -48,6 +49,12 @@ import {
   readSyncMetadata,
   analyzeMigrationSources,
   executeMigrationToDrive,
+  LOCAL_QUOTES_KEY,
+  LOCAL_CLIENTS_KEY,
+  LOCAL_TRASH_QUOTES_KEY,
+  LOCAL_TRASH_CLIENTS_KEY,
+  LOCAL_PENDING_KEY,
+  LOCAL_SYNC_META_KEY,
   type MigrationAnalysis,
   type MigrationExecutionResult,
 } from "./syncService";
@@ -55,6 +62,22 @@ import { getOrCreateDriveFolder, listQuotesFromDrive } from "./googleDriveServic
 import { HistoryModal } from "./components/HistoryModal";
 import { DirectoryModal } from "./components/DirectoryModal";
 import { TrashModal, type TrashTab } from "./components/TrashModal";
+import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
+import { SettingsModal } from "./components/SettingsModal";
+import { PdfPreviewModal } from "./components/PdfPreviewModal";
+import {
+  resolveTabSession,
+  buildNewQuoteTabUrl,
+  readTabDraft,
+  writeTabDraft,
+  clearTabDraft,
+  readSharedIssuerConfig,
+  pruneStaleTabDrafts,
+  registerActiveTabNumber,
+  unregisterActiveTabNumber,
+  computeNextQuoteNumberAcrossTabs,
+  ensureAvailableQuoteNumberBeforeSave,
+} from "./tabSessionManager";
 import defaultFirebaseConfig from "../firebase-applet-config.json";
 
 // Dynamic Client-side Firebase Firestore initialization helper (used for legacy migration / fallback)
@@ -234,6 +257,22 @@ const getNextSuggestedInvoiceNumber = (prefix: string, list: Cotizacion[]) => {
 };
 
 export default function App() {
+  // Independent per-tab session & draft identity (multi-tab isolation)
+  const [initialTabSession] = useState(() => resolveTabSession());
+  const tabId = initialTabSession.tabId;
+  const [newQuoteTabUrl, setNewQuoteTabUrl] = useState<string>(() => buildNewQuoteTabUrl());
+
+  // Integrated @react-pdf/renderer PDF Preview Viewer state
+  const [pdfPreviewState, setPdfPreviewState] = useState<{
+    isOpen: boolean;
+    quote: Cotizacion | null;
+    sourceLabel: "Editor" | "Historial";
+  }>({
+    isOpen: false,
+    quote: null,
+    sourceLabel: "Editor",
+  });
+
   const [loading, setLoading] = useState<boolean>(false);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [historyList, setHistoryList] = useState<Cotizacion[]>([]);
@@ -335,6 +374,7 @@ export default function App() {
   const [dbSource, setDbSource] = useState<"gdrive" | "offline" | "firebase" | "server">("gdrive");
   const [firebaseConfigStr, setFirebaseConfigStr] = useState<string>("");
   const [showDbSettings, setShowDbSettings] = useState<boolean>(false);
+  const [showQuickClauses, setShowQuickClauses] = useState<boolean>(false);
 
   // Google Auth State (Single authorized owner account)
   const [authUser, setAuthUser] = useState<{ email: string; displayName: string | null; photoURL: string | null } | null>(null);
@@ -432,15 +472,27 @@ export default function App() {
   const igv = igvActivo ? taxableBase * (taxRate / 100) : 0;
   const total = taxableBase + igv;
 
-  // Set default live dates & load configurations
+  // Set default live dates & load independent per-tab draft + shared studio data
   useEffect(() => {
+    // Strip transient `&new=1` parameter once this tab starts, keeping `?draft=<tabId>`
+    // so reloading this tab restores its own independent draft.
+    if (initialTabSession.cleanUrl && typeof window !== "undefined") {
+      try {
+        window.history.replaceState(null, "", initialTabSession.cleanUrl);
+      } catch {
+        // ignore history API errors in sandboxed iframes
+      }
+    }
+
+    pruneStaleTabDrafts();
+
     const today = new Date();
     const dd = String(today.getDate()).padStart(2, "0");
     const mm = String(today.getMonth() + 1).padStart(2, "0");
     const yyyy = today.getFullYear();
     const activeFecha = `${dd}/${mm}/${yyyy}`;
     const activePrefix = `${yyyy}-${mm}-`;
-    
+
     setFechaActual(activeFecha);
     setCotizacionPrefix(activePrefix);
 
@@ -448,92 +500,186 @@ export default function App() {
     ensureLocalSafetySnapshot();
 
     const offlineHist = readLocalQuotes();
-
-    const raw = localStorage.getItem("one_estudio_autosave_checkpoint1");
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed.cliente) setCliente(parsed.cliente);
-        if (parsed.proyecto) setProyecto(parsed.proyecto);
-        
-        // Auto-upgrade if it's the old default "00195" or set draft
-        let startNum = getNextSuggestedInvoiceNumber(activePrefix, offlineHist);
-        if (parsed.numero && parsed.numero !== "00195" && parsed.numero !== "00001") {
-          startNum = parsed.numero;
-        }
-        setCotizacionNumero(startNum);
-        
-        if (parsed.observaciones && parsed.observaciones !== "Adelanto 50%, tiempo de entrega...") {
-          setObservaciones(parsed.observaciones);
-        } else {
-          setObservaciones("");
-        }
-        if (parsed.igvActivo !== undefined) setIgvActivo(parsed.igvActivo);
-        if (parsed.items && parsed.items.length) {
-          const cleanLoadedItems = parsed.items.filter((it: CotizacionItem) => it.producto && it.producto.trim() !== "");
-          setItems(cleanLoadedItems);
-        }
-        
-        // Advanced Customizer load configs
-        if (parsed.moneda) setMoneda(parsed.moneda);
-        if (parsed.discountPercentage !== undefined) setDiscountPercentage(parsed.discountPercentage);
-        if (parsed.themeColor) setThemeColor(parsed.themeColor);
-        if (parsed.bancoSoles) setBancoSoles(parsed.bancoSoles);
-        if (parsed.cciSoles) setCciSoles(parsed.cciSoles);
-        if (parsed.bancoDolares) setBancoDolares(parsed.bancoDolares);
-        if (parsed.cciDolares) setCciDolares(parsed.cciDolares);
-        if (parsed.detracciones) setDetracciones(parsed.detracciones);
-
-        // Customizable brand, emisor profile and taxes load configs
-        if (parsed.brandName) setBrandName(parsed.brandName === "ONE ESPACIO CREATIVO" ? "ONE ESTUDIO GRÁFICO" : parsed.brandName);
-        if (parsed.brandSubtitle) setBrandSubtitle(parsed.brandSubtitle);
-        if (parsed.emisorNombre) setEmisorNombre(parsed.emisorNombre);
-        if (parsed.emisorRuc) setEmisorRuc(parsed.emisorRuc);
-        if (parsed.emisorTelefono) setEmisorTelefono(parsed.emisorTelefono);
-        if (parsed.emisorEmail) setEmisorEmail(parsed.emisorEmail);
-        if (parsed.emisorDireccion) setEmisorDireccion(parsed.emisorDireccion);
-        if (parsed.taxRate !== undefined) setTaxRate(parsed.taxRate);
-      } catch (err) {
-        console.error("Error al cargar autoguardado", err);
-        setCotizacionNumero(getNextSuggestedInvoiceNumber(activePrefix, offlineHist));
-      }
-    } else {
-      setCotizacionNumero(getNextSuggestedInvoiceNumber(activePrefix, offlineHist));
-    }
-
-    // Load saved client contacts directory (preserving one_estudio_contactos intact, respecting Trash/tombstones)
     const initialTrashedQuotes = readLocalTrashedQuotes();
     const initialTrashedClients = readLocalTrashedClients();
     const initialClientTombstones = readLocalClientTombstones();
+    const initialTombstones = readLocalTombstones();
     setTrashedQuotes(initialTrashedQuotes);
     setTrashedClients(initialTrashedClients);
 
-    const loadedContactos: ClientData[] = [...readLocalClients()];
-    if (offlineHist && Array.isArray(offlineHist)) {
-      offlineHist.forEach((q: Cotizacion) => {
-        if (q.cliente && q.cliente.nombre && q.cliente.nombre.trim()) {
-          const cid = getClientStableId(q.cliente);
-          const isTrashedOrDeleted =
-            Boolean(initialTrashedClients[cid]) ||
-            Boolean(
-              initialClientTombstones[cid] &&
-                (!initialClientTombstones[cid].restoredAt ||
-                  new Date(initialClientTombstones[cid].deletedAt).getTime() >
-                    new Date(initialClientTombstones[cid].restoredAt!).getTime())
-            );
-          if (isTrashedOrDeleted) return;
-          const exists = loadedContactos.some(
-            (c) =>
-              getClientStableId(c) === cid ||
-              c.nombre.toLowerCase().trim() === q.cliente.nombre.toLowerCase().trim()
+    if (initialTabSession.isNewTabIntent) {
+      // Brand-new blank quotation tab triggered from «Nueva cotización»:
+      // Inherit studio settings (bank/emisor/theme) without copying client/project/items.
+      const sharedConfig = readSharedIssuerConfig();
+      if (sharedConfig.moneda) setMoneda(sharedConfig.moneda);
+      if (sharedConfig.themeColor) setThemeColor(sharedConfig.themeColor);
+      if (sharedConfig.bancoSoles) setBancoSoles(sharedConfig.bancoSoles);
+      if (sharedConfig.cciSoles) setCciSoles(sharedConfig.cciSoles);
+      if (sharedConfig.bancoDolares) setBancoDolares(sharedConfig.bancoDolares);
+      if (sharedConfig.cciDolares) setCciDolares(sharedConfig.cciDolares);
+      if (sharedConfig.detracciones) setDetracciones(sharedConfig.detracciones);
+      if (sharedConfig.brandName) setBrandName(sharedConfig.brandName);
+      if (sharedConfig.brandSubtitle) setBrandSubtitle(sharedConfig.brandSubtitle);
+      if (sharedConfig.emisorNombre) setEmisorNombre(sharedConfig.emisorNombre);
+      if (sharedConfig.emisorRuc) setEmisorRuc(sharedConfig.emisorRuc);
+      if (sharedConfig.emisorTelefono) setEmisorTelefono(sharedConfig.emisorTelefono);
+      if (sharedConfig.emisorEmail) setEmisorEmail(sharedConfig.emisorEmail);
+      if (sharedConfig.emisorDireccion) setEmisorDireccion(sharedConfig.emisorDireccion);
+      if (sharedConfig.taxRate !== undefined) setTaxRate(sharedConfig.taxRate);
+
+      const freshNumero = computeNextQuoteNumberAcrossTabs(
+        tabId,
+        activePrefix,
+        offlineHist,
+        initialTombstones,
+        initialTrashedQuotes
+      );
+      setCotizacionNumero(freshNumero);
+      setCliente({ nombre: "", ruc: "", contacto: "", telefono: "" });
+      setProyecto("");
+      setItems([]);
+      setObservaciones("");
+      setEditingQuoteId(null);
+      setEditingQuoteCreatedAt(null);
+      setEditingQuoteBaseUpdatedAt(null);
+      setEditingQuoteDriveFileId(null);
+      setCurrentQuoteStatus("pendiente");
+
+      // Register immediately so another new tab opened right away gets an even higher number
+      registerActiveTabNumber(tabId, activePrefix, freshNumero, null);
+    } else {
+      const savedDraft = readTabDraft(tabId);
+      if (savedDraft) {
+        try {
+          if (savedDraft.cliente) setCliente(savedDraft.cliente);
+          if (savedDraft.proyecto !== undefined) setProyecto(savedDraft.proyecto);
+
+          const restoredPrefix = savedDraft.prefix || activePrefix;
+          setCotizacionPrefix(restoredPrefix);
+
+          // Auto-upgrade if it's the old default "00195" or missing
+          let startNum = computeNextQuoteNumberAcrossTabs(
+            tabId,
+            restoredPrefix,
+            offlineHist,
+            initialTombstones,
+            initialTrashedQuotes
           );
-          if (!exists) {
-            loadedContactos.push({ ...q.cliente, id: cid });
+          if (savedDraft.numero && savedDraft.numero !== "00195" && savedDraft.numero !== "00001") {
+            startNum = savedDraft.numero;
           }
+          setCotizacionNumero(startNum);
+
+          if (savedDraft.observaciones && savedDraft.observaciones !== "Adelanto 50%, tiempo de entrega...") {
+            setObservaciones(savedDraft.observaciones);
+          } else {
+            setObservaciones("");
+          }
+          if (savedDraft.igvActivo !== undefined) setIgvActivo(savedDraft.igvActivo);
+          if (savedDraft.items && savedDraft.items.length) {
+            const cleanLoadedItems = savedDraft.items.filter(
+              (it: CotizacionItem) => it.producto && it.producto.trim() !== ""
+            );
+            setItems(cleanLoadedItems);
+          }
+
+          if (savedDraft.status) setCurrentQuoteStatus(savedDraft.status);
+          if (savedDraft.editingQuoteId !== undefined) setEditingQuoteId(savedDraft.editingQuoteId || null);
+          if (savedDraft.editingQuoteCreatedAt !== undefined) {
+            setEditingQuoteCreatedAt(savedDraft.editingQuoteCreatedAt || null);
+          }
+          if (savedDraft.editingQuoteBaseUpdatedAt !== undefined) {
+            setEditingQuoteBaseUpdatedAt(savedDraft.editingQuoteBaseUpdatedAt || null);
+          }
+          if (savedDraft.editingQuoteDriveFileId !== undefined) {
+            setEditingQuoteDriveFileId(savedDraft.editingQuoteDriveFileId || null);
+          }
+
+          // Advanced Customizer load configs
+          if (savedDraft.moneda) setMoneda(savedDraft.moneda);
+          if (savedDraft.discountPercentage !== undefined) setDiscountPercentage(savedDraft.discountPercentage);
+          if (savedDraft.themeColor) setThemeColor(savedDraft.themeColor);
+          if (savedDraft.bancoSoles) setBancoSoles(savedDraft.bancoSoles);
+          if (savedDraft.cciSoles) setCciSoles(savedDraft.cciSoles);
+          if (savedDraft.bancoDolares) setBancoDolares(savedDraft.bancoDolares);
+          if (savedDraft.cciDolares) setCciDolares(savedDraft.cciDolares);
+          if (savedDraft.detracciones) setDetracciones(savedDraft.detracciones);
+
+          // Customizable brand, emisor profile and taxes load configs
+          if (savedDraft.brandName) {
+            setBrandName(
+              savedDraft.brandName === "ONE ESPACIO CREATIVO"
+                ? "ONE ESTUDIO GRÁFICO"
+                : savedDraft.brandName
+            );
+          }
+          if (savedDraft.brandSubtitle) setBrandSubtitle(savedDraft.brandSubtitle);
+          if (savedDraft.emisorNombre) setEmisorNombre(savedDraft.emisorNombre);
+          if (savedDraft.emisorRuc) setEmisorRuc(savedDraft.emisorRuc);
+          if (savedDraft.emisorTelefono) setEmisorTelefono(savedDraft.emisorTelefono);
+          if (savedDraft.emisorEmail) setEmisorEmail(savedDraft.emisorEmail);
+          if (savedDraft.emisorDireccion) setEmisorDireccion(savedDraft.emisorDireccion);
+          if (savedDraft.taxRate !== undefined) setTaxRate(savedDraft.taxRate);
+
+          registerActiveTabNumber(tabId, restoredPrefix, startNum, savedDraft.editingQuoteId || null);
+        } catch (err) {
+          console.error("Error al cargar autoguardado de pestaña", err);
+          const fallbackNum = computeNextQuoteNumberAcrossTabs(
+            tabId,
+            activePrefix,
+            offlineHist,
+            initialTombstones,
+            initialTrashedQuotes
+          );
+          setCotizacionNumero(fallbackNum);
+          registerActiveTabNumber(tabId, activePrefix, fallbackNum, null);
         }
-      });
+      } else {
+        const startNum = computeNextQuoteNumberAcrossTabs(
+          tabId,
+          activePrefix,
+          offlineHist,
+          initialTombstones,
+          initialTrashedQuotes
+        );
+        setCotizacionNumero(startNum);
+        registerActiveTabNumber(tabId, activePrefix, startNum, null);
+      }
     }
-    setContactos(loadedContactos);
+
+    // Helper to build merged contacts directory respecting trash & tombstones
+    const buildActiveContactosList = (quotesSource: Cotizacion[]) => {
+      const currentTrashedClients = readLocalTrashedClients();
+      const currentClientTombstones = readLocalClientTombstones();
+      const loadedContactos: ClientData[] = [...readLocalClients()];
+      if (quotesSource && Array.isArray(quotesSource)) {
+        quotesSource.forEach((q: Cotizacion) => {
+          if (q.cliente && q.cliente.nombre && q.cliente.nombre.trim()) {
+            const cid = getClientStableId(q.cliente);
+            const isTrashedOrDeleted =
+              Boolean(currentTrashedClients[cid]) ||
+              Boolean(
+                currentClientTombstones[cid] &&
+                  (!currentClientTombstones[cid].restoredAt ||
+                    new Date(currentClientTombstones[cid].deletedAt).getTime() >
+                      new Date(currentClientTombstones[cid].restoredAt!).getTime())
+              );
+            if (isTrashedOrDeleted) return;
+            const exists = loadedContactos.some(
+              (c) =>
+                getClientStableId(c) === cid ||
+                c.nombre.toLowerCase().trim() === q.cliente.nombre.toLowerCase().trim()
+            );
+            if (!exists) {
+              loadedContactos.push({ ...q.cliente, id: cid });
+            }
+          }
+        });
+      }
+      return loadedContactos;
+    };
+
+    setContactos(buildActiveContactosList(offlineHist));
 
     // Load database channel selection (default: Google Drive + Sheets)
     const savedDbSource = localStorage.getItem("one_db_source");
@@ -618,8 +764,36 @@ export default function App() {
       setSyncStatus("pending");
     };
 
+    // Keep shared history, clients, and trash synchronized across open browser tabs
+    // WITHOUT ever overwriting the active quotation form in this tab.
+    const handleStorageEvent = (event: StorageEvent) => {
+      if (!event.key) return;
+      if (event.key === LOCAL_QUOTES_KEY) {
+        const freshQuotes = readLocalQuotes();
+        setHistoryList(freshQuotes);
+        setContactos(buildActiveContactosList(freshQuotes));
+      } else if (event.key === LOCAL_CLIENTS_KEY) {
+        setContactos(buildActiveContactosList(readLocalQuotes()));
+      } else if (event.key === LOCAL_TRASH_QUOTES_KEY) {
+        setTrashedQuotes(readLocalTrashedQuotes());
+      } else if (event.key === LOCAL_TRASH_CLIENTS_KEY) {
+        setTrashedClients(readLocalTrashedClients());
+        setContactos(buildActiveContactosList(readLocalQuotes()));
+      } else if (event.key === LOCAL_PENDING_KEY || event.key === LOCAL_SYNC_META_KEY) {
+        setPendingSyncCount(readPendingQueue().length + (isClientsSyncDirty() ? 1 : 0));
+        setSyncMeta(readSyncMetadata());
+      }
+    };
+
+    const handleTabUnload = () => {
+      unregisterActiveTabNumber(tabId);
+    };
+
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
+    window.addEventListener("storage", handleStorageEvent);
+    window.addEventListener("beforeunload", handleTabUnload);
+    window.addEventListener("pagehide", handleTabUnload);
 
     setIsLoaded(true);
 
@@ -627,19 +801,30 @@ export default function App() {
       unsubscribeAuth();
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("storage", handleStorageEvent);
+      window.removeEventListener("beforeunload", handleTabUnload);
+      window.removeEventListener("pagehide", handleTabUnload);
+      unregisterActiveTabNumber(tabId);
     };
   }, []);
 
-  // Universal Autoflow Autosave Effect! Triggered automatically on state transitions
+  // Independent per-tab autosave + active quote number reservation!
+  // Each tab writes exclusively to its own draft slot so simultaneous tabs never overwrite one another.
   useEffect(() => {
     if (!isLoaded) return;
-    const draft = {
+    writeTabDraft(tabId, {
       cliente,
       proyecto,
+      prefix: cotizacionPrefix,
       numero: cotizacionNumero,
       observaciones,
       igvActivo,
       items,
+      status: currentQuoteStatus,
+      editingQuoteId,
+      editingQuoteCreatedAt,
+      editingQuoteBaseUpdatedAt,
+      editingQuoteDriveFileId,
       moneda,
       discountPercentage,
       themeColor,
@@ -655,15 +840,25 @@ export default function App() {
       emisorTelefono,
       emisorEmail,
       emisorDireccion,
-      taxRate
-    };
-    localStorage.setItem("one_estudio_autosave_checkpoint1", JSON.stringify(draft));
+      taxRate,
+    });
+    registerActiveTabNumber(tabId, cotizacionPrefix, cotizacionNumero, editingQuoteId);
   }, [
-    isLoaded, cliente, proyecto, cotizacionNumero, observaciones, igvActivo, 
-    items, moneda, discountPercentage, themeColor, 
+    isLoaded, tabId, cliente, proyecto, cotizacionPrefix, cotizacionNumero, observaciones, igvActivo,
+    items, currentQuoteStatus, editingQuoteId, editingQuoteCreatedAt, editingQuoteBaseUpdatedAt, editingQuoteDriveFileId,
+    moneda, discountPercentage, themeColor,
     bancoSoles, cciSoles, bancoDolares, cciDolares, detracciones,
     brandName, brandSubtitle, emisorNombre, emisorRuc, emisorTelefono, emisorEmail, emisorDireccion, taxRate
   ]);
+
+  const handleNewQuoteTabClick = () => {
+    // Refresh this tab's active number reservation right before opening the new tab
+    registerActiveTabNumber(tabId, cotizacionPrefix, cotizacionNumero, editingQuoteId);
+    // Rotate the link target asynchronously so subsequent clicks open distinct independent tabs
+    setTimeout(() => {
+      setNewQuoteTabUrl(buildNewQuoteTabUrl());
+    }, 0);
+  };
 
   // Compatibility helper (prevents build errors from legacy event signatures)
   const saveLocalDraft = (
@@ -853,14 +1048,39 @@ export default function App() {
 
     setLoading(true);
     let overrideNumero: string | undefined;
+    let reassignedNotice = "";
+
+    const currentFullId = `${cotizacionPrefix}${cotizacionNumero}`;
+    const isEditingExistingInitial = !options?.saveAsNewNumber && editingQuoteId === currentFullId;
+
     if (options?.saveAsNewNumber) {
       const mergedKnown = historyList.length ? historyList : readLocalQuotes();
-      overrideNumero = computeNextRandomQuoteNumber(cotizacionPrefix, mergedKnown, readLocalTombstones());
+      overrideNumero = computeNextQuoteNumberAcrossTabs(
+        tabId,
+        cotizacionPrefix,
+        mergedKnown,
+        readLocalTombstones(),
+        readLocalTrashedQuotes()
+      );
       setCotizacionNumero(overrideNumero);
       setEditingQuoteId(null);
       setEditingQuoteCreatedAt(null);
       setEditingQuoteBaseUpdatedAt(null);
       setEditingQuoteDriveFileId(null);
+    } else if (!isEditingExistingInitial) {
+      // Multi-tab collision guard: verify quote number is still unique across saved/trashed/tombstoned records
+      const availability = ensureAvailableQuoteNumberBeforeSave({
+        tabId,
+        prefix: cotizacionPrefix,
+        numero: cotizacionNumero,
+        isEditingExisting: false,
+        knownQuotes: historyList,
+      });
+      if (availability.reassigned) {
+        overrideNumero = availability.numero;
+        setCotizacionNumero(availability.numero);
+        reassignedNotice = ` (N° ajustado de ${availability.previousId} a ${availability.fullId} para evitar duplicados)`;
+      }
     }
 
     const payload = buildCurrentQuotePayload(overrideNumero);
@@ -921,10 +1141,12 @@ export default function App() {
               "success"
             );
           } else {
-            const nextNum = computeNextRandomQuoteNumber(
+            const nextNum = computeNextQuoteNumberAcrossTabs(
+              tabId,
               cotizacionPrefix,
               result.mergedQuotes,
-              readLocalTombstones()
+              readLocalTombstones(),
+              readLocalTrashedQuotes()
             );
             setCotizacionNumero(nextNum);
             setEditingQuoteId(null);
@@ -933,8 +1155,8 @@ export default function App() {
             setEditingQuoteDriveFileId(null);
             showNotification(
               result.sheetsWarning
-                ? `Cotización ${quoteId} guardada en Google Drive (Sheets con aviso). Siguiente N°: ${nextNum}.`
-                : `Cotización ${quoteId} sincronizada en Drive y Sheets. Nueva correlativa aleatoria: N° ${nextNum}.`,
+                ? `Cotización ${quoteId} guardada en Google Drive${reassignedNotice} (Sheets con aviso). Siguiente N°: ${nextNum}.`
+                : `Cotización ${quoteId} sincronizada en Drive y Sheets${reassignedNotice}. Nueva correlativa aleatoria: N° ${nextNum}.`,
               "success"
             );
           }
@@ -948,10 +1170,12 @@ export default function App() {
               "info"
             );
           } else {
-            const nextNum = computeNextRandomQuoteNumber(
+            const nextNum = computeNextQuoteNumberAcrossTabs(
+              tabId,
               cotizacionPrefix,
               result.mergedQuotes,
-              readLocalTombstones()
+              readLocalTombstones(),
+              readLocalTrashedQuotes()
             );
             setCotizacionNumero(nextNum);
             setEditingQuoteId(null);
@@ -960,7 +1184,7 @@ export default function App() {
             setEditingQuoteDriveFileId(null);
             showNotification(
               result.errorMessage ||
-                `Cotización ${quoteId} guardada localmente como PENDIENTE. Siguiente N°: ${nextNum}.`,
+                `Cotización ${quoteId} guardada localmente como PENDIENTE${reassignedNotice}. Siguiente N°: ${nextNum}.`,
               "info"
             );
           }
@@ -985,9 +1209,15 @@ export default function App() {
           setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
           showNotification(`Cotización ${quoteId} actualizada en Firestore.`, "success");
         } else {
-          const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
+          const nextNum = computeNextQuoteNumberAcrossTabs(
+            tabId,
+            cotizacionPrefix,
+            hist,
+            readLocalTombstones(),
+            readLocalTrashedQuotes()
+          );
           setCotizacionNumero(nextNum);
-          showNotification(`Cotización ${quoteId} guardada. Siguiente N° aleatorio: ${nextNum}.`, "success");
+          showNotification(`Cotización ${quoteId} guardada${reassignedNotice}. Siguiente N° aleatorio: ${nextNum}.`, "success");
         }
       } else if (dbSource === "offline") {
         const hist = readLocalQuotes();
@@ -1001,9 +1231,15 @@ export default function App() {
           setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
           showNotification(`Cotización ${quoteId} actualizada localmente.`, "success");
         } else {
-          const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
+          const nextNum = computeNextQuoteNumberAcrossTabs(
+            tabId,
+            cotizacionPrefix,
+            hist,
+            readLocalTombstones(),
+            readLocalTrashedQuotes()
+          );
           setCotizacionNumero(nextNum);
-          showNotification(`Cotización ${quoteId} guardada localmente. Nueva correlativa: N° ${nextNum}.`, "success");
+          showNotification(`Cotización ${quoteId} guardada localmente${reassignedNotice}. Nueva correlativa: N° ${nextNum}.`, "success");
         }
       } else {
         const { getIdToken } = await import("./googleAuth");
@@ -1029,9 +1265,15 @@ export default function App() {
             setEditingQuoteBaseUpdatedAt(payload.updatedAt || null);
             showNotification(`Cotización ${quoteId} actualizada en servidor.`, "success");
           } else {
-            const nextNum = getNextSuggestedInvoiceNumber(cotizacionPrefix, hist);
+            const nextNum = computeNextQuoteNumberAcrossTabs(
+              tabId,
+              cotizacionPrefix,
+              hist,
+              readLocalTombstones(),
+              readLocalTrashedQuotes()
+            );
             setCotizacionNumero(nextNum);
-            showNotification(`Cotización ${quoteId} guardada en servidor. Próxima correlatividad: N° ${nextNum}.`, "success");
+            showNotification(`Cotización ${quoteId} guardada en servidor${reassignedNotice}. Próxima correlatividad: N° ${nextNum}.`, "success");
           }
         } else {
           showNotification("Error de servidor al intentar guardar.", "error");
@@ -1146,10 +1388,12 @@ export default function App() {
           res.mergedQuotes.some((q) => q.id === currentQuoteId) ||
           Boolean(readLocalTombstones()[currentQuoteId]);
         if (alreadyTaken) {
-          const safeNext = computeNextRandomQuoteNumber(
+          const safeNext = computeNextQuoteNumberAcrossTabs(
+            tabId,
             cotizacionPrefix,
             res.mergedQuotes,
-            readLocalTombstones()
+            readLocalTombstones(),
+            res.trashedQuotes
           );
           setCotizacionNumero(safeNext);
         }
@@ -1482,7 +1726,13 @@ export default function App() {
 
       // 2. Generate a new random ascending number (+1 to +3) for the local changes
       const prefix = localQuote.prefix || cotizacionPrefix;
-      const newNumero = computeNextRandomQuoteNumber(prefix, updated, readLocalTombstones());
+      const newNumero = computeNextQuoteNumberAcrossTabs(
+        tabId,
+        prefix,
+        updated,
+        readLocalTombstones(),
+        readLocalTrashedQuotes()
+      );
       const nowIso = new Date().toISOString();
       const newQuote: Cotizacion = {
         ...localQuote,
@@ -1921,7 +2171,13 @@ export default function App() {
         const freshPrefix = `${yyyy}-${mm}-`;
         const allKnown = historyList.length ? historyList : readLocalQuotes();
         setCotizacionPrefix(freshPrefix);
-        const resetNumero = computeNextRandomQuoteNumber(freshPrefix, allKnown, readLocalTombstones());
+        const resetNumero = computeNextQuoteNumberAcrossTabs(
+          tabId,
+          freshPrefix,
+          allKnown,
+          readLocalTombstones(),
+          readLocalTrashedQuotes()
+        );
         const resetObs = "";
         const resetItems: CotizacionItem[] = [];
 
@@ -1959,168 +2215,123 @@ export default function App() {
         setEmisorDireccion("Leoncio Prado V7, Paucarpata");
         setTaxRate(18);
 
-        localStorage.removeItem("one_estudio_autosave_checkpoint1");
+        clearTabDraft(tabId);
         showNotification(`Editor restablecido. Nueva cotización N° ${resetNumero}.`, "info");
       }
     });
   };
 
-  // Nomenclatura oficial dinámica: ONE COTIZACIÓN YYYY-MM-(número)
+  // Nomenclatura oficial dinámica: ONE COTIZACIÓN AAAA-MM-XXXXX
   const getFullQuotationFilename = (prefix = cotizacionPrefix, numero = cotizacionNumero) => {
-    let cleanNum = String(numero || "00001").trim();
-    const effectivePrefix = prefix || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}-`;
-    if (cleanNum.startsWith(effectivePrefix)) {
-      cleanNum = cleanNum.replace(effectivePrefix, "");
-    }
-    cleanNum = cleanNum.replace(/^[ -]+/, "").trim() || "00001";
-    return `ONE COTIZACIÓN ${effectivePrefix}${cleanNum}`;
+    return getQuotationBaseFilename(prefix, numero);
   };
 
-  // Descarga directa de archivo PDF con la nomenclatura requerida: ONE COTIZACIÓN 2026-10-XXXXX.pdf
-  const handleDownloadDirectPDF = async (targetQuote?: Cotizacion | null): Promise<boolean> => {
-    // Si se pasa una cotización del historial que no está en el lienzo activo, se carga primero
-    if (targetQuote && targetQuote.id !== `${cotizacionPrefix}${cotizacionNumero}`) {
-      handleCargarQuote(targetQuote);
-      await new Promise(resolve => setTimeout(resolve, 350));
-    }
+  const getCurrentIssuerDefaults = (): Partial<PdfIssuerDefaults> => ({
+    brandName,
+    emisorNombre,
+    emisorRuc,
+    emisorTelefono,
+    emisorEmail,
+    emisorDireccion,
+    themeColor,
+    bancoSoles,
+    cciSoles,
+    bancoDolares,
+    cciDolares,
+    detracciones,
+  });
 
-    const activeItems = targetQuote ? (targetQuote.items || []) : items;
-    const validItems = activeItems.filter(i => i.producto && i.producto.trim() !== "");
+  // Generador unificado de PDF A4 con texto real seleccionable (@react-pdf/renderer)
+  // Desde el historial utiliza directamente los datos del registro sin cargarlo en el editor.
+  const handleDownloadDirectPDF = async (targetQuote?: Cotizacion | null): Promise<boolean> => {
+    const quoteForPdf: Cotizacion = targetQuote || buildCurrentQuotePayload();
+    const validItems = (quoteForPdf.items || []).filter(
+      (i) => i && typeof i.producto === "string" && i.producto.trim() !== ""
+    );
     if (!validItems.length) {
       showNotification("Debe tener al menos un ítem con descripción para poder generar la cotización.", "info");
       return false;
     }
 
     setLoading(true);
-    setIsExporting(true); // Activa modo limpio de documento para renderizar solo lo final
-    const qNum = targetQuote ? targetQuote.numero : cotizacionNumero;
-    const qPrefix = targetQuote ? targetQuote.prefix : cotizacionPrefix;
-    const pdfFilename = `${getFullQuotationFilename(qPrefix, qNum)}.pdf`;
+    const baseName = getQuotationBaseFilename(quoteForPdf.prefix, quoteForPdf.numero, quoteForPdf.id);
+    const pdfFilename = `${baseName}.pdf`;
     showNotification(`Generando "${pdfFilename}"...`, "info");
 
-    const previousDocTitle = document.title;
-    document.title = getFullQuotationFilename(qPrefix, qNum);
-
     try {
-      // Esperar brevemente para que React aplique el modo limpio sin controles auxiliares
-      await new Promise(resolve => setTimeout(resolve, 300));
-
-      const docElement = document.getElementById("main-cotizador-sheet");
-      if (!docElement) throw new Error("Elemento de cotización no encontrado");
-
-      // Aplicar clase temporal para que los inputs se muestren limpios sin bordes durante la captura
-      docElement.classList.add("pdf-capture-mode");
-      await new Promise(resolve => setTimeout(resolve, 150));
-
-      const canvas = await html2canvas(docElement, {
-        scale: 2.5,
-        useCORS: true,
-        logging: false,
-        backgroundColor: "#ffffff",
-        scrollX: 0,
-        scrollY: 0,
-        windowWidth: 920,
-        ignoreElements: (element) => {
-          return element.classList.contains("no-print") || 
-                 element.classList.contains("no-pdf") ||
-                 element.classList.contains("clause-builder") ||
-                 element.tagName === "BUTTON";
-        }
+      const generated = await downloadQuotationPdf(quoteForPdf, {
+        defaults: getCurrentIssuerDefaults(),
       });
-
-      docElement.classList.remove("pdf-capture-mode");
-
-      const imgData = canvas.toDataURL("image/jpeg", 0.98);
-      const pdf = new jsPDF({
-        orientation: "portrait",
-        unit: "mm",
-        format: "a4"
-      });
-
-      const pdfPageWidth = 210;
-      const pdfPageHeight = 297;
-      // EXACTAMENTE DE CANTO A CANTO (0 márgenes para que ocupe todo el ancho)
-      const contentWidth = pdfPageWidth;
-      const contentHeight = (canvas.height * contentWidth) / canvas.width;
-
-      if (contentHeight <= pdfPageHeight) {
-        pdf.addImage(imgData, "JPEG", 0, 0, contentWidth, contentHeight, undefined, "FAST");
-      } else {
-        let heightLeft = contentHeight;
-        let position = 0;
-
-        pdf.addImage(imgData, "JPEG", 0, position, contentWidth, contentHeight, undefined, "FAST");
-        heightLeft -= pdfPageHeight;
-
-        while (heightLeft > 0) {
-          position = heightLeft - contentHeight;
-          pdf.addPage();
-          pdf.addImage(imgData, "JPEG", 0, position, contentWidth, contentHeight, undefined, "FAST");
-          heightLeft -= pdfPageHeight;
-        }
-      }
-
-      // Descarga directa por Blob para máxima compatibilidad con el navegador y entornos iframe
-      try {
-        const pdfBlob = pdf.output("blob");
-        const pdfUrl = URL.createObjectURL(pdfBlob);
-        const downloadLink = document.createElement("a");
-        downloadLink.href = pdfUrl;
-        downloadLink.download = pdfFilename;
-        document.body.appendChild(downloadLink);
-        downloadLink.click();
-        setTimeout(() => {
-          document.body.removeChild(downloadLink);
-          URL.revokeObjectURL(pdfUrl);
-        }, 3000);
-      } catch (blobErr) {
-        console.warn("Fallback to pdf.save:", blobErr);
-        pdf.save(pdfFilename);
-      }
-
-      showNotification(`¡Archivo "${pdfFilename}" descargado exitosamente!`, "success");
+      showNotification(`Archivo "${generated.filename}" descargado correctamente.`, "success");
       return true;
     } catch (err) {
-      console.error("Error al generar PDF:", err);
-      showNotification("Abriendo vista para impresión de alta calidad...", "info");
-      window.print();
+      console.error("Error al generar PDF con @react-pdf/renderer:", err);
+      showNotification("No se pudo generar el PDF. Inténtalo nuevamente.", "error");
       return false;
     } finally {
-      document.title = previousDocTitle;
-      const docElement = document.getElementById("main-cotizador-sheet");
-      if (docElement) docElement.classList.remove("pdf-capture-mode");
-      setIsExporting(false);
       setLoading(false);
     }
   };
 
-  // Diálogo nativo de impresión / Guardar como PDF del navegador
-  const handleExportPDF = async () => {
-    const validItems = items.filter(i => i.producto.trim() !== "");
+  // Impresión unificada: imprime el mismo documento PDF A4 generado por @react-pdf/renderer
+  const handleExportPDF = async (targetQuote?: Cotizacion | null) => {
+    const quoteForPrint: Cotizacion = targetQuote || buildCurrentQuotePayload();
+    const validItems = (quoteForPrint.items || []).filter(
+      (i) => i && typeof i.producto === "string" && i.producto.trim() !== ""
+    );
     if (!validItems.length) {
-      showNotification("Debe tener al menos un ítem con descripción para poder generar la cotización.", "info");
+      showNotification("Debe tener al menos un ítem con descripción para poder imprimir la cotización.", "info");
       return;
     }
 
     setLoading(true);
-    setIsExporting(true);
-    const pdfFilename = getFullQuotationFilename();
-    showNotification(`Preparando impresión de "${pdfFilename}.pdf"...`, "info");
-
-    const previousDocTitle = document.title;
-    document.title = pdfFilename;
+    const baseName = getQuotationBaseFilename(quoteForPrint.prefix, quoteForPrint.numero, quoteForPrint.id);
+    showNotification(`Preparando impresión de "${baseName}.pdf"...`, "info");
 
     try {
-      await new Promise(resolve => setTimeout(resolve, 350));
-      window.print();
+      await printQuotationPdf(quoteForPrint, {
+        defaults: getCurrentIssuerDefaults(),
+      });
     } catch (err) {
-      console.error(err);
-      showNotification("Error al intentar abrir el diálogo de impresión.", "error");
+      console.error("Error al imprimir PDF generado:", err);
+      showNotification("No se pudo abrir la impresión directa del PDF; usando impresión del navegador.", "info");
+      window.print();
     } finally {
-      document.title = previousDocTitle;
-      setIsExporting(false);
       setLoading(false);
     }
+  };
+
+  // Vista previa integrada del PDF real (@react-pdf/renderer) desde el Editor
+  const handleOpenPdfPreviewFromEditor = () => {
+    const quoteSnapshot = buildCurrentQuotePayload();
+    const validItems = (quoteSnapshot.items || []).filter(
+      (i) => i && typeof i.producto === "string" && i.producto.trim() !== ""
+    );
+    if (!validItems.length) {
+      showNotification("Agrega al menos un ítem con descripción para ver la vista previa del PDF.", "info");
+      return;
+    }
+    setPdfPreviewState({
+      isOpen: true,
+      quote: quoteSnapshot,
+      sourceLabel: "Editor",
+    });
+  };
+
+  // Vista previa integrada del PDF real directamente desde un registro del Historial (sin tocar el editor activo)
+  const handleOpenPdfPreviewFromHistory = (targetQuote: Cotizacion) => {
+    const validItems = (targetQuote.items || []).filter(
+      (i) => i && typeof i.producto === "string" && i.producto.trim() !== ""
+    );
+    if (!validItems.length) {
+      showNotification("Esta cotización histórica no tiene ítems registrados para generar el PDF.", "info");
+      return;
+    }
+    setPdfPreviewState({
+      isOpen: true,
+      quote: targetQuote,
+      sourceLabel: "Historial",
+    });
   };
 
   // Captura de imagen corporativa en PNG de alta resolución
@@ -2374,7 +2585,13 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
   // Duplicar / Clonar Cotización existente con nuevo correlativo aleatorio ascendente
   const handleCloneQuote = (sourceQuote?: Cotizacion) => {
     const knownQuotes = historyList.length ? historyList : readLocalQuotes();
-    const nextNum = computeNextRandomQuoteNumber(cotizacionPrefix, knownQuotes, readLocalTombstones());
+    const nextNum = computeNextQuoteNumberAcrossTabs(
+      tabId,
+      cotizacionPrefix,
+      knownQuotes,
+      readLocalTombstones(),
+      readLocalTrashedQuotes()
+    );
 
     if (sourceQuote) {
       if (sourceQuote.cliente) setCliente({ ...sourceQuote.cliente });
@@ -2697,65 +2914,81 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
   );
 
   return (
-    <div className="min-h-screen font-['Poppins'] flex flex-col bg-slate-100 text-[#0F1829] p-2 sm:p-5">
-      
-      {/* Dynamic Toast System */}
+    <div className="min-h-screen font-sans flex flex-col bg-slate-100 text-[#0F1829] px-2.5 py-3 sm:px-5 sm:py-6">
+
+      {/* Toast Notification */}
       {toast.message && (
-        <div className={`no-print print:hidden fixed bottom-6 right-6 z-50 flex items-center gap-3 px-5 py-3.5 rounded-xl shadow-2xl transition-all duration-300 transform translate-y-0 scale-100 max-w-md ${
-          toast.type === "success" ? "bg-emerald-600 text-white" :
-          toast.type === "error" ? "bg-rose-600 text-white" : "bg-[#040d16] text-[#2CB1C9] border border-[#2CB1C9]/30"
-        }`}>
-          {toast.type === "success" && <CheckCircle className="w-5 h-5 shrink-0" />}
-          {toast.type === "error" && <AlertCircle className="w-5 h-5 shrink-0" />}
-          <span className="text-xs font-semibold leading-normal">{toast.message}</span>
+        <div
+          role="status"
+          aria-live="polite"
+          className={`no-print print:hidden fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl border shadow-2xl max-w-md text-xs font-bold transition-all ${
+            toast.type === "success"
+              ? "bg-emerald-600 text-white border-emerald-500"
+              : toast.type === "error"
+                ? "bg-rose-600 text-white border-rose-500"
+                : "bg-[#040D16] text-[#2CB1C9] border-[#2CB1C9]/40"
+          }`}
+        >
+          {toast.type === "success" && <CheckCircle className="w-4 h-4 text-white shrink-0" />}
+          {toast.type === "error" && <AlertCircle className="w-4 h-4 text-white shrink-0" />}
+          {toast.type === "info" && <CheckCircle2 className="w-4 h-4 text-[#2CB1C9] shrink-0" />}
+          <span className="leading-snug">{toast.message}</span>
         </div>
       )}
 
       {/* Loading Overlay */}
       {loading && (
-        <div className="no-print print:hidden fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950/60 backdrop-blur-sm transition-all text-center">
-          <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-2xl flex flex-col items-center gap-4 max-w-xs border border-slate-100">
-            <Loader2 className="w-12 h-12 text-[#2CB1C9] animate-spin" />
-            <p className="text-xs font-black uppercase tracking-wider text-slate-800">Generando Cotización...</p>
+        <div className="no-print print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
+          <div className="bg-white px-6 py-5 rounded-2xl border border-slate-200 shadow-2xl flex items-center gap-3.5 max-w-xs">
+            <Loader2 className="w-6 h-6 text-[#2CB1C9] animate-spin shrink-0" />
+            <p className="text-sm font-bold text-slate-800">Procesando documento...</p>
           </div>
         </div>
       )}
 
-      {/* Preview header reminder */}
+      {/* Preview Top Bar */}
       {previewMode && (
-        <div className="no-print print:hidden bg-[#2CB1C9] text-white px-5 sm:px-6 py-3 flex items-center justify-between sticky top-0 z-40 rounded-xl max-w-[900px] w-full mx-auto shadow-lg mb-4 gap-3 animate-fade-in select-none border border-cyan-300/30">
-          <div className="flex items-center gap-2">
-            <Eye className="w-4 h-4 animate-pulse" />
-            <span className="text-xs font-bold tracking-wider uppercase">VISTA PREVIA DEL DOCUMENTO</span>
+        <div className="no-print print:hidden bg-[#2CB1C9] text-white px-4 sm:px-5 py-2.5 flex items-center justify-between sticky top-2 z-40 rounded-xl max-w-[920px] w-full mx-auto mb-4 gap-3 shadow-lg select-none">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="h-8 w-8 rounded-lg bg-white/20 flex items-center justify-center shrink-0">
+              <Eye className="w-4 h-4 text-white" />
+            </div>
+            <span className="text-xs sm:text-sm font-extrabold uppercase tracking-wide text-white truncate">
+              Vista previa del documento
+            </span>
           </div>
-          <div className="flex items-center gap-2 ml-auto">
+          <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={() => handleDownloadDirectPDF()}
-              className="bg-[#040D16] hover:bg-black text-[#2CB1C9] border border-[#2CB1C9]/50 text-xs font-bold px-3.5 py-1.5 rounded-full transition-all cursor-pointer flex items-center gap-1.5 shadow-sm active:scale-95"
+              className="h-9 bg-[#040D16] hover:bg-black text-[#2CB1C9] border border-[#040D16] text-xs font-black uppercase tracking-wide px-3.5 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-md"
               title={`Descargar archivo PDF: ${getFullQuotationFilename()}.pdf`}
             >
               <Download className="w-3.5 h-3.5" />
               <span>Descargar PDF</span>
             </button>
             <button
+              type="button"
               onClick={handleCaptureScreenshot}
-              className="bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3 py-1.5 rounded-full transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
+              className="h-9 bg-white/20 hover:bg-white/30 border border-white/30 text-white text-xs font-bold px-3 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               title="Descargar imagen PNG de alta resolución"
             >
-              <Camera className="w-3.5 h-3.5" />
+              <Camera className="w-3.5 h-3.5 text-white" />
               <span className="hidden sm:inline">Captura PNG</span>
             </button>
             <button
-              onClick={handleExportPDF}
-              className="bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3 py-1.5 rounded-full transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
-              title="Abrir diálogo de impresión del navegador"
+              type="button"
+              onClick={() => handleExportPDF()}
+              className="h-9 bg-white/20 hover:bg-white/30 border border-white/30 text-white text-xs font-bold px-3 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Imprimir documento PDF generado"
             >
-              <Printer className="w-3.5 h-3.5" />
+              <Printer className="w-3.5 h-3.5 text-white" />
               <span className="hidden sm:inline">Imprimir</span>
             </button>
             <button
+              type="button"
               onClick={() => setPreviewMode(false)}
-              className="ml-2 bg-white/20 hover:bg-white text-white hover:text-[#040D16] p-2 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-90 shadow-sm"
+              className="ml-1 h-10 w-10 bg-white/20 hover:bg-white text-white hover:text-[#040D16] rounded-full transition-colors cursor-pointer inline-flex items-center justify-center shrink-0 border border-white/40 shadow-sm"
               title="Regresar al editor"
               aria-label="Cerrar vista previa y regresar al editor"
             >
@@ -2765,481 +2998,75 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         </div>
       )}
 
-      {/* STYLE INJECTIONS FOR DYNAMIC BRANDING THEMES */}
+      {/* Dynamic Theme Tokens */}
       <style>{`
         .theme-bg { background-color: ${themeColor} !important; }
         .theme-text { color: ${themeColor} !important; }
         .theme-border { border-color: ${themeColor} !important; }
         .theme-border-b { border-bottom-color: ${themeColor} !important; }
         .theme-border-l { border-left-color: ${themeColor} !important; }
-        .theme-outline:focus { outline-color: ${themeColor} !important; }
-        .accent-checkbox { accent-color: ${themeColor} !important; }
+        .theme-outline:focus { outline-color: ${themeColor} !important; border-color: ${themeColor} !important; }
         .theme-ring:focus { --tw-ring-color: ${themeColor} !important; }
+        .accent-checkbox { accent-color: ${themeColor} !important; }
       `}</style>
 
-      {/* 
-        ===========================================================
-        COMPACT INTEGRATED EDITOR CONTROL RIBBON
-        =========================================================== 
-      */}
-      {/* 
-        ===========================================================
-        COMPACT SYSTEM INTEGRATION PANEL (Option 3 Implementation)
-        =========================================================== 
-      */}
+      {/* Reorganized Top Workspace Bar */}
       {!previewMode && (
-        <div className="no-print print:hidden max-w-[900px] w-full mx-auto bg-slate-900 text-white rounded-xl shadow-md p-4 mb-5 border border-slate-800 animate-fade-in text-xs select-none">
-          <div className="flex flex-col gap-3">
-            {/* Row 1: Header, Google Single-User Auth & Real Sync State */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2 flex-wrap">
-                <Database className="w-4 h-4 text-[#2CB1C9] shrink-0" />
-                <span className="font-extrabold uppercase tracking-wider text-slate-200 text-[11px]">
-                  Google Drive + Sheets • Sincronización
-                </span>
-
-                {/* Real 4-state Sync Badge */}
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                    syncStatus === "synced"
-                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                      : syncStatus === "syncing"
-                        ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
-                        : syncStatus === "error"
-                          ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
-                          : "bg-amber-500/15 text-amber-300 border-amber-500/40"
-                  }`}
-                  title={
-                    syncMeta.lastSyncedAt
-                      ? `Última sincronización confirmada en Drive: ${new Date(syncMeta.lastSyncedAt).toLocaleString()}`
-                      : "Aún no se ha completado una sincronización con Google Drive"
-                  }
-                >
-                  {syncStatus === "synced" && <CheckCircle2 className="w-3 h-3" />}
-                  {syncStatus === "syncing" && <Loader2 className="w-3 h-3 animate-spin" />}
-                  {syncStatus === "pending" && <Clock className="w-3 h-3" />}
-                  {syncStatus === "error" && <AlertTriangle className="w-3 h-3" />}
-                  <span>
-                    {syncStatus === "synced"
-                      ? "Sincronizado"
-                      : syncStatus === "syncing"
-                        ? "Sincronizando..."
-                        : syncStatus === "error"
-                          ? "Error de sincronización"
-                          : pendingSyncCount > 0
-                            ? `Pendiente (${pendingSyncCount})`
-                            : "Pendiente"}
-                  </span>
-                </span>
-
-                {!isOnline && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                    <WifiOff className="w-3 h-3" /> Sin conexión
-                  </span>
-                )}
-              </div>
-
-              {/* Single-user Google Auth Controls */}
-              <div className="flex flex-wrap items-center gap-2">
-                {!authUser ? (
-                  <button
-                    type="button"
-                    disabled={isAuthenticating}
-                    onClick={() => handleGoogleSignIn()}
-                    className="bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 px-3 py-1.5 rounded-lg font-bold text-[11px] transition-all cursor-pointer flex items-center gap-2 shadow-sm active:scale-95 disabled:opacity-60"
-                    title={`Iniciar sesión con Google (${AUTHORIZED_EMAIL}) para sincronizar con Drive y Sheets`}
-                  >
-                    {isAuthenticating ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
-                    ) : (
-                      <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                        <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
-                        <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/>
-                        <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"/>
-                        <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
-                      </svg>
-                    )}
-                    <span>Iniciar sesión con Google</span>
-                  </button>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <div className="flex items-center gap-1.5 bg-slate-950/90 px-2.5 py-1 rounded-full border border-slate-700 text-[10.5px]">
-                      <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${hasWorkspaceAccess ? "text-emerald-400" : "text-amber-400"}`} />
-                      <span className="text-slate-200 font-semibold truncate max-w-[180px]" title={authUser.email}>
-                        {authUser.email}
-                      </span>
-                    </div>
-
-                    {!hasWorkspaceAccess && (
-                      <button
-                        type="button"
-                        disabled={isAuthenticating}
-                        onClick={() => handleGoogleSignIn({ forceConsent: false })}
-                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 rounded-lg font-black text-[10.5px] transition-all cursor-pointer flex items-center gap-1 shadow-sm disabled:opacity-60"
-                        title="Google requiere renovar el token OAuth para acceder a Drive y Sheets en esta sesión"
-                      >
-                        {isAuthenticating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Cloud className="w-3 h-3" />}
-                        <span>Autorizar Drive y Sheets</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleGoogleLogout}
-                      className="bg-slate-800 hover:bg-rose-600/80 text-slate-300 hover:text-white p-1.5 rounded-lg border border-slate-700 transition-all cursor-pointer"
-                      title="Cerrar sesión de Google"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Real Error / Warning Banners (never hidden) */}
-            {(authError || syncErrorDetail || sheetsWarning) && (
-              <div className="space-y-1.5">
-                {authError && (
-                  <div className="bg-rose-950/70 border border-rose-500/40 text-rose-200 rounded-lg px-3 py-2 flex items-start justify-between gap-2 text-[10.5px]">
-                    <div className="flex items-start gap-2">
-                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                      <span>{authError}</span>
-                    </div>
-                    <button type="button" onClick={() => setAuthError(null)} className="text-rose-300 hover:text-white cursor-pointer">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {syncErrorDetail && (
-                  <div className="bg-rose-950/60 border border-rose-500/35 text-rose-200 rounded-lg px-3 py-2 flex items-start justify-between gap-2 text-[10.5px]">
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                      <span>{syncErrorDetail}</span>
-                    </div>
-                    <button type="button" onClick={() => setSyncErrorDetail(null)} className="text-rose-300 hover:text-white cursor-pointer">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {sheetsWarning && (
-                  <div className="bg-amber-950/60 border border-amber-500/40 text-amber-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-                    <div className="flex items-start gap-2 flex-1">
-                      <Table2 className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <span>{sheetsWarning}</span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isRebuildingSheets}
-                      onClick={handleRebuildSheetsIndex}
-                      className="bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 rounded font-black text-[10px] cursor-pointer shrink-0 disabled:opacity-50"
-                    >
-                      Reconstruir Sheets
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Row 2: Persistence Mode Selectors & Sync / Migration / Backup Tools */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              {/* Storage channel selector */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-semibold text-slate-400 text-[10.5px]">Almacenamiento:</span>
-                <div className="inline-flex flex-wrap bg-slate-950 p-1 rounded-lg border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDbSource("gdrive");
-                      localStorage.setItem("one_db_source", "gdrive");
-                      showNotification("Google Drive (principal) + Google Sheets (índice) activo.", "success");
-                      fetchHistory();
-                    }}
-                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[10.5px] ${
-                      dbSource === "gdrive"
-                        ? "bg-[#2CB1C9] text-slate-950 shadow-sm"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                    title="Guarda cada cotización completa en Google Drive y actualiza el índice en Google Sheets"
-                  >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>Drive + Sheets</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDbSource("offline");
-                      localStorage.setItem("one_db_source", "offline");
-                      showNotification("Modo Solo Dispositivo activo. Se guarda localmente en este navegador.", "info");
-                    }}
-                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[10.5px] ${
-                      dbSource === "offline"
-                        ? "bg-amber-600 text-white shadow-sm"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                    title="Guarda únicamente en la memoria local de este navegador"
-                  >
-                    <WifiOff className="w-3.5 h-3.5" />
-                    <span>Local</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDbSource("firebase");
-                      localStorage.setItem("one_db_source", "firebase");
-                      showNotification("Canal legado Firestore seleccionado (solo lectura/respaldo).", "info");
-                      fetchHistory();
-                    }}
-                    className={`px-2.5 py-1 rounded font-bold transition-all cursor-pointer flex items-center gap-1 text-[10.5px] ${
-                      dbSource === "firebase"
-                        ? "bg-slate-700 text-cyan-300 shadow-sm"
-                        : "text-slate-500 hover:text-slate-300"
-                    }`}
-                    title="Acceso al historial legado en Firestore"
-                  >
-                    <span>Firestore</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Multi-device sync, Rebuild Sheets, Migration & Backup tools */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleSyncCloudAndLocal()}
-                  disabled={loading || syncStatus === "syncing"}
-                  className="bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 border border-cyan-500/50 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px] disabled:opacity-50"
-                  title="Sincronizar cotizaciones locales y pendientes con Google Drive y Google Sheets"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncStatus === "syncing" ? "animate-spin" : ""}`} />
-                  <span>Sincronizar{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ""}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleRebuildSheetsIndex}
-                  disabled={isRebuildingSheets}
-                  className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px] disabled:opacity-50"
-                  title="Reconstruir la hoja índice en Google Sheets a partir de los JSON guardados en Google Drive"
-                >
-                  <Table2 className={`w-3.5 h-3.5 ${isRebuildingSheets ? "animate-pulse" : ""}`} />
-                  <span>Reconstruir Sheets</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleOpenMigrationWizard}
-                  className="bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px]"
-                  title="Detectar historial y clientes existentes (Local, Firestore, Servidor, Drive), descargar respaldo y migrar sin perder datos"
-                >
-                  <Database className="w-3.5 h-3.5" />
-                  <span>Migrar</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTrashInitialTab("quotes");
-                    setTrashModalOpen(true);
-                  }}
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1.5 text-[10.5px]"
-                  title="Abrir Papelera de Cotizaciones y Clientes"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Papelera{trashedTotalCount > 0 ? ` (${trashedTotalCount})` : ""}</span>
-                </button>
-
-                {syncMeta.driveFolderUrl && (
-                  <a
-                    href={syncMeta.driveFolderUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold flex items-center gap-1 text-[10.5px]"
-                    title="Abrir carpeta ONE Estudio Gráfico - Cotizaciones en Google Drive"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Drive</span>
-                  </a>
-                )}
-
-                {syncMeta.spreadsheetUrl && (
-                  <a
-                    href={syncMeta.spreadsheetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold flex items-center gap-1 text-[10.5px]"
-                    title="Abrir hoja índice de cotizaciones en Google Sheets"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Sheets</span>
-                  </a>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleExportBackupJson}
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
-                  title="Descargar copia de seguridad física en archivo JSON"
-                >
-                  <Download className="w-3.5 h-3.5 text-slate-300" />
-                  <span className="hidden sm:inline">JSON</span>
-                </button>
-
-                <label
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
-                  title="Restaurar cotizaciones desde un archivo de respaldo JSON"
-                >
-                  <Upload className="w-3.5 h-3.5 text-slate-300" />
-                  <span className="hidden sm:inline">Importar</span>
-                  <input
-                    type="file"
-                    accept=".json"
-                    onChange={handleImportBackupJson}
-                    className="hidden"
-                  />
-                </label>
-
-                <button
-                  type="button"
-                  onClick={handleExportCsv}
-                  className="bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 px-2 py-1.5 rounded-lg transition-all font-bold cursor-pointer flex items-center gap-1 text-[10.5px]"
-                  title="Descargar reporte consolidado en formato CSV para Excel"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">CSV</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowDbSettings(!showDbSettings)}
-                  className="bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-slate-200 p-1.5 rounded-lg border border-slate-800 transition-all cursor-pointer"
-                  title="Ajustes técnicos avanzados"
-                >
-                  <Settings className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Compact status summary note */}
-            <div className="bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-300">
-              <p className="leading-snug">
-                {dbSource === "gdrive" ? (
-                  hasWorkspaceAccess ? (
-                    <>
-                      <strong className="text-cyan-300">Drive + Sheets activo:</strong> cada cotización se guarda como JSON completo en la carpeta <em className="text-slate-100">ONE Estudio Gráfico - Cotizaciones</em> y se indexa en Google Sheets.
-                    </>
-                  ) : authUser ? (
-                    <>
-                      <strong className="text-amber-300">Sesión activa sin permiso temporal de Drive:</strong> haz clic en <em className="text-amber-200">Autorizar Drive y Sheets</em> para sincronizar con la nube. Tus cambios locales siguen protegidos.
-                    </>
-                  ) : (
-                    <>
-                      <strong className="text-slate-200">Trabajo local protegido:</strong> inicia sesión con <span className="font-mono text-cyan-300">{AUTHORIZED_EMAIL}</span> para sincronizar entre dispositivos usando Google Drive y Google Sheets.
-                    </>
-                  )
-                ) : dbSource === "offline" ? (
-                  <>
-                    <strong className="text-amber-300">Modo Solo Dispositivo:</strong> las cotizaciones se guardan únicamente en este navegador hasta que cambies a Drive + Sheets y sincronices.
-                  </>
-                ) : (
-                  <>
-                    <strong className="text-slate-200">Canal legado ({dbSource}):</strong> usa <em className="text-amber-300">Migrar</em> para transferir tu historial a Google Drive y Google Sheets con respaldo previo.
-                  </>
-                )}
-              </p>
-              {syncMeta.lastSyncedAt && (
-                <span className="text-[10px] text-slate-400 font-mono shrink-0">
-                  Últ. sync: {new Date(syncMeta.lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                </span>
-              )}
-            </div>
-
-            {/* Advanced connection panel (legacy Firestore & Server fallback settings) */}
-            {showDbSettings && (
-              <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 animate-fade-in mt-1 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-extrabold text-[#2CB1C9] uppercase text-[10px] tracking-wider">
-                    Ajustes Técnicos & Canales Legados
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDbSource("server");
-                        localStorage.setItem("one_db_source", "server");
-                        showNotification("Canal legado Servidor API seleccionado.", "info");
-                        fetchHistory();
-                      }}
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
-                        dbSource === "server"
-                          ? "bg-emerald-600 text-white border-emerald-500"
-                          : "bg-slate-900 text-slate-400 border-slate-700 hover:text-white"
-                      }`}
-                    >
-                      Usar Servidor API (Legado)
-                    </button>
-                    <span className="text-[9.5px] text-slate-400 font-mono">
-                      Cuenta: {AUTHORIZED_EMAIL} • Proyecto: {defaultFirebaseConfig.projectId}
-                    </span>
-                  </div>
-                </div>
-                <p className="text-slate-400 leading-normal text-[10px]">
-                  Configuración opcional de Firestore (usada solo si deseas leer o migrar desde un proyecto Firebase personalizado):
-                </p>
-                <textarea
-                  value={firebaseConfigStr}
-                  onChange={(e) => setFirebaseConfigStr(e.target.value)}
-                  placeholder={`{\n  "apiKey": "${defaultFirebaseConfig.apiKey}",\n  "projectId": "${defaultFirebaseConfig.projectId}",\n  "authDomain": "${defaultFirebaseConfig.authDomain}"\n}`}
-                  className="w-full h-16 bg-slate-900 border border-slate-800 rounded p-2 text-slate-200 font-mono text-[10px] focus:outline-none focus:border-[#2CB1C9]"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFirebaseConfigStr("");
-                      localStorage.removeItem("one_firebase_config_keys");
-                      firestoreInstanceDb = null;
-                      firebaseInstanceApp = null;
-                      showNotification("Restablecido a la configuración predeterminada.", "info");
-                    }}
-                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1 rounded font-semibold text-[10px] cursor-pointer"
-                  >
-                    Restablecer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      try {
-                        const parsed = JSON.parse(firebaseConfigStr);
-                        if (!parsed.apiKey) {
-                          showNotification("El JSON debe contener al menos el campo 'apiKey'.", "error");
-                          return;
-                        }
-                        localStorage.setItem("one_firebase_config_keys", JSON.stringify(parsed));
-                        firestoreInstanceDb = null;
-                        firebaseInstanceApp = null;
-                        const testDb = getActiveFirebaseDb();
-                        if (testDb) {
-                          showNotification("Configuración personalizada de Firestore guardada.", "success");
-                        } else {
-                          showNotification("Error de inicialización. Verifica los valores.", "error");
-                        }
-                      } catch {
-                        showNotification("Formato JSON inválido. Revisa las comillas y comas.", "error");
-                      }
-                    }}
-                    className="bg-[#2CB1C9] hover:bg-[#2CB1C9]/80 text-slate-950 px-3 py-1 rounded font-black text-[10px] cursor-pointer uppercase transition-all"
-                  >
-                    Guardar Config
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        <TopWorkspaceBar
+          authorizedEmail={AUTHORIZED_EMAIL}
+          authUser={authUser}
+          hasWorkspaceAccess={hasWorkspaceAccess}
+          isAuthenticating={isAuthenticating}
+          isOnline={isOnline}
+          loading={loading}
+          syncStatus={syncStatus}
+          pendingSyncCount={pendingSyncCount}
+          syncMeta={syncMeta}
+          dbSource={dbSource}
+          isRebuildingSheets={isRebuildingSheets}
+          historyCount={historyList.length}
+          clientsCount={contactos.length}
+          trashedTotalCount={trashedTotalCount}
+          authError={authError}
+          syncErrorDetail={syncErrorDetail}
+          sheetsWarning={sheetsWarning}
+          onDismissAuthError={() => setAuthError(null)}
+          onDismissSyncError={() => setSyncErrorDetail(null)}
+          onGoogleSignIn={(opts) => handleGoogleSignIn(opts)}
+          onGoogleLogout={handleGoogleLogout}
+          onChangeDbSource={(source) => {
+            setDbSource(source);
+            localStorage.setItem("one_db_source", source);
+            if (source === "gdrive") {
+              showNotification("Google Drive (principal) + Google Sheets (índice) activo.", "success");
+              fetchHistory();
+            } else if (source === "offline") {
+              showNotification("Modo Solo Dispositivo activo. Se guarda localmente en este navegador.", "info");
+            } else {
+              showNotification("Canal legado Firestore seleccionado (solo lectura/respaldo).", "info");
+              fetchHistory();
+            }
+          }}
+          onSyncNow={() => handleSyncCloudAndLocal()}
+          onOpenHistory={() => {
+            setHistoryOpen(true);
+            fetchHistory();
+          }}
+          onOpenDirectory={() => setDirectoryModalOpen(true)}
+          onOpenTrash={() => {
+            setTrashInitialTab("quotes");
+            setTrashModalOpen(true);
+          }}
+          onRebuildSheets={handleRebuildSheetsIndex}
+          onOpenMigration={handleOpenMigrationWizard}
+          onExportBackupJson={handleExportBackupJson}
+          onImportBackupJson={handleImportBackupJson}
+          onExportCsv={handleExportCsv}
+          onCapturePng={handleCaptureScreenshot}
+          onOpenSettings={() => setShowDbSettings(true)}
+          newQuoteTabUrl={newQuoteTabUrl}
+          onNewQuoteTabClick={handleNewQuoteTabClick}
+        />
       )}
 
       {/* 
@@ -3247,279 +3074,294 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         THE REAL UNIFIED INVOICE CANVAS (Matches user's single HTML)
         =========================================================== 
       */}
-      <div 
-        id="main-cotizador-sheet" 
-        className="max-w-[900px] w-full mx-auto bg-white rounded-lg overflow-hidden shadow-[0_4px_12px_rgba(0,0,0,0.1)] transition-all flex flex-col border border-slate-200"
+      <div
+        id="main-cotizador-sheet"
+        className="max-w-[920px] w-full mx-auto bg-white rounded-xl overflow-hidden shadow-[0_4px_12px_rgba(0,0,0,0.1)] flex flex-col border border-slate-200/80"
       >
-        
-        {/* ENCABEZADO CON LOGO (Estilo limpio blanco con línea divisoria cyan de canto a canto) */}
-        <div className="print-fixed-header w-full">
-          <div className="bg-white text-slate-800 p-6 sm:px-8 sm:py-5 print:px-8 print:py-4 flex flex-col sm:flex-row print:flex-row items-start sm:items-center print:items-center justify-between border-b-[3px] border-solid border-[#2CB1C9]">
-            <div className="flex flex-col mb-4 sm:mb-0 print:mb-0">
-              <img src={logoOne} alt="ONE estudio gráfico Logo" className="h-16 print:h-14 w-auto max-w-[240px] object-contain" />
+        {/* ENCABEZADO DEL DOCUMENTO */}
+        <div className="print-fixed-header w-full bg-[#10273F]">
+          <div className="bg-[#10273F] text-[#22C2DC] px-5 py-6 sm:px-8 sm:py-7 print:px-8 print:py-5 flex flex-col sm:flex-row print:flex-row items-start sm:items-center print:items-center justify-between gap-5 border-b-[3px] border-solid border-[#22C2DC]">
+            <div className="flex flex-col shrink-0">
+              <img
+                src={logoOne}
+                alt="ONE Estudio Gráfico"
+                className="h-16 sm:h-[74px] print:h-16 w-auto max-w-[260px] object-contain select-none"
+              />
             </div>
 
-            <div className="text-left sm:text-right print:text-right text-xs space-y-0.5 text-slate-600">
-              <h2 className="text-sm font-extrabold text-[#2CB1C9] tracking-wider uppercase mb-1">OBED GUEVARA</h2>
-              <p className="font-semibold text-slate-700">RUC: 10417585350</p>
-              <p className="flex items-center sm:justify-end gap-1.5"><i className='bx bxl-whatsapp text-sm text-[#2CB1C9]' /> +51 991 820 589</p>
-              <p className="flex items-center sm:justify-end gap-1.5"><i className='bx bx-envelope text-sm text-[#2CB1C9]' /> obedjoel@gmail.com</p>
-              <p className="flex items-center sm:justify-end gap-1.5"><i className='bx bx-map text-sm text-[#2CB1C9]' /> Leoncio Prado V7, Paucarpata</p>
+            <div className="text-left sm:text-right print:text-right text-xs space-y-1 text-[#22C2DC]">
+              <h2 className="text-sm sm:text-[15px] font-extrabold text-[#22C2DC] uppercase tracking-[0.14em]">
+                OBED GUEVARA
+              </h2>
+              <p className="font-bold text-[#22C2DC] tabular-nums tracking-wide">
+                RUC 10417585350
+              </p>
+              <p className="flex items-center sm:justify-end print:justify-end gap-1.5 tabular-nums font-medium text-[#22C2DC]">
+                <i className="bx bxl-whatsapp text-[15px] text-[#22C2DC] shrink-0" />
+                <span>+51 991 820 589</span>
+              </p>
+              <p className="flex items-center sm:justify-end print:justify-end gap-1.5 font-medium text-[#22C2DC]">
+                <i className="bx bx-envelope text-[15px] text-[#22C2DC] shrink-0" />
+                <span>obedjoel@gmail.com</span>
+              </p>
+              <p className="flex items-center sm:justify-end print:justify-end gap-1.5 font-medium text-[#22C2DC]">
+                <i className="bx bx-map text-[15px] text-[#22C2DC] shrink-0" />
+                <span>Leoncio Prado V7, Paucarpata</span>
+              </p>
             </div>
           </div>
         </div>
 
-        <div className="print-body-content flex-1 max-w-[900px] w-full mx-auto">
-          {/* SECCIÓN FECHA Y NÚMERO (Fondo blanco con línea cyan de canto a canto) */}
-          <div className="flex flex-col sm:flex-row print:flex-row items-start sm:items-center print:items-center justify-between px-6 sm:px-8 print:px-8 py-3 bg-white border-b-[2px] border-solid border-[#2CB1C9] gap-2">
-            <div>
-              <p className="text-xs text-slate-800 font-bold select-none">
-                <strong>Fecha de Emisión:</strong> {fechaActual || "Cargando..."}
+        <div className="print-body-content flex-1 max-w-[920px] w-full mx-auto">
+          {/* FRANJA DE EMISIÓN Y NÚMERO DE COTIZACIÓN */}
+          <div className="flex flex-col sm:flex-row print:flex-row items-start sm:items-end print:items-end justify-between px-5 sm:px-8 print:px-8 py-4 bg-white border-b-[2px] border-solid theme-border-b gap-3">
+            <div className="space-y-0.5">
+              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 select-none">
+                Fecha de emisión
+              </span>
+              <p className="text-sm font-bold text-[#0F1829] tabular-nums select-none">
+                {fechaActual || "Cargando..."}
               </p>
+              {!isDocumentClean && editingQuoteId && (
+                <p className="no-print no-pdf inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full mt-1 tabular-nums">
+                  <span>Editando cotización · {editingQuoteId}</span>
+                </p>
+              )}
             </div>
-            <div className="flex items-center gap-1.5 text-xs text-slate-800 font-bold">
-              <span>N° COTIZACIÓN:</span>
-              <span className="font-extrabold text-[#2CB1C9] select-none">{cotizacionPrefix}</span>
-              <input 
-                type="text" 
-                value={cotizacionNumero}
-                onChange={(e) => {
-                  setCotizacionNumero(e.target.value);
-                }}
-                className="w-20 text-xs text-[#2CB1C9] font-extrabold font-sans placeholder-slate-400 border-b border-dashed border-[#2CB1C9] focus:outline-none focus:border-solid bg-transparent px-1 py-0 text-center hover:bg-slate-100 rounded transition-colors print:border-none print:bg-transparent"
-                title="Haz clic para modificar el número correlativo de la cotización"
-                placeholder="00001"
-              />
+
+            <div className="text-left sm:text-right print:text-right">
+              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 select-none">
+                Cotización N.°
+              </span>
+              <div className="inline-flex items-baseline gap-0.5 mt-0.5">
+                <span className="text-lg sm:text-xl font-black tracking-tight theme-text tabular-nums select-none">
+                  {cotizacionPrefix}
+                </span>
+                <input
+                  type="text"
+                  value={cotizacionNumero}
+                  onChange={(e) => setCotizacionNumero(e.target.value)}
+                  aria-label="Número correlativo de cotización"
+                  className="w-[5.2rem] text-lg sm:text-xl font-black tracking-tight theme-text tabular-nums placeholder:text-slate-400 border-b-2 border-dashed theme-border focus:border-solid focus:outline-none bg-transparent px-0.5 py-0 text-left sm:text-right hover:bg-slate-50 rounded-xs transition-colors print:border-none print:bg-transparent"
+                  title="Haz clic para modificar el número correlativo"
+                  placeholder="00001"
+                />
+              </div>
             </div>
           </div>
 
-          {/* MAIN BODY OF THE DOCUMENT */}
-          <div className="p-6 sm:p-8 print:px-8 print:py-5 space-y-6 print:space-y-4">
+          {/* CUERPO PRINCIPAL DEL DOCUMENTO */}
+          <div className="p-5 sm:p-8 print:px-8 print:py-5 space-y-7 print:space-y-4">
+            {/* SECCIÓN 1: DATOS DEL CLIENTE */}
+            <section className="space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1 select-none">
+                <h2 className="border-l-4 theme-border-l pl-3.5 text-xs font-extrabold tracking-wider uppercase text-slate-800">
+                  Información del cliente
+                </h2>
 
-          {/* DATOS CLIENTE */}
-          <div className="space-y-3">
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 border-l-4 theme-border-l pl-3.5 select-none">
-              <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
-                <span>INFORMACIÓN DEL CLIENTE</span>
-              </h2>
-              {!isDocumentClean && (
-                <div className="flex flex-wrap items-center gap-1.5 no-print no-pdf">
-                  <button 
-                    type="button"
-                    onClick={handleSaveContacto}
-                    className="text-[10px] font-black uppercase bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-md transition-all cursor-pointer shadow-sm flex items-center gap-1.5 active:scale-95"
-                    title="Almacenar este contacto en el directorio de clientes para usarlo en futuras cotizaciones"
-                  >
-                    <span>💾 GUARDAR EN DIRECTORIO</span>
-                  </button>
-                  <button 
-                    type="button"
-                    onClick={() => setDirectoryModalOpen(true)}
-                    className="text-[10px] font-black uppercase bg-[#040D16] hover:bg-slate-850 text-[#2CB1C9] border-2 border-[#2CB1C9] px-3 py-1.5 rounded-md transition-all cursor-pointer shadow-sm flex items-center gap-1.5 active:scale-95 ring-1 ring-[#2CB1C9]/30"
-                    title="Abrir directorio para elegir un cliente y cargar sus datos en 1 clic"
-                  >
-                    <Users className="w-3.5 h-3.5 stroke-[2.5]" />
-                    <span>MOSTRAR DIRECTORIO</span>
-                    <span className="bg-[#2CB1C9] text-[#040D16] text-[9.5px] font-black px-1.5 py-0.2 rounded-full leading-tight">
-                      {contactos.length}
-                    </span>
-                  </button>
-                  {contactos.length > 0 && (
+                {!isDocumentClean && (
+                  <div className="flex flex-wrap items-center gap-2 no-print no-pdf">
                     <button
                       type="button"
-                      onClick={handleClearContactos}
-                      className="text-[10px] font-extrabold uppercase bg-rose-50 hover:bg-rose-100 text-rose-700 px-2 py-1.5 rounded-md transition-all cursor-pointer"
-                      title="Mover todos los clientes del directorio a la papelera"
+                      onClick={handleSaveContacto}
+                      className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                      title="Guardar este cliente en el directorio"
                     >
-                      🗑️ Vaciar
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Guardar en directorio</span>
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => setDirectoryModalOpen(true)}
+                      className="h-8 px-3 rounded-lg border border-[#2CB1C9] bg-[#040D16] hover:bg-black text-[#2CB1C9] text-[11px] font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                      title="Abrir directorio para elegir o editar clientes"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>Directorio</span>
+                      <span className="px-1.5 py-0.5 rounded-full bg-[#2CB1C9] text-[#040D16] text-[10px] font-black leading-none tabular-nums">
+                        {contactos.length}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {!isDocumentClean && contactos.length > 0 && (
+                <div className="no-print no-pdf flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg select-none">
+                  <label
+                    htmlFor="quick-client-select"
+                    className="text-[11px] font-bold uppercase tracking-wider text-slate-600 whitespace-nowrap shrink-0"
+                  >
+                    Cargar del directorio
+                  </label>
+                  <select
+                    id="quick-client-select"
+                    className="flex-1 h-9 bg-white border border-slate-300 rounded-lg px-2.5 text-xs sm:text-sm text-slate-800 font-semibold focus:outline-none theme-outline cursor-pointer"
+                    value=""
+                    onChange={(e) => {
+                      const selected = contactos.find((c) => c.nombre === e.target.value);
+                      if (selected) handleSelectContacto(selected);
+                    }}
+                  >
+                    <option value="">
+                      Seleccionar cliente guardado ({contactos.length} disponibles)...
+                    </option>
+                    {contactos.map((cont, cIdx) => (
+                      <option key={cIdx} value={cont.nombre}>
+                        {cont.nombre}
+                        {cont.ruc ? ` — RUC ${cont.ruc}` : ""}
+                        {cont.contacto ? ` (${cont.contacto})` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
-            </div>
 
-            {!isDocumentClean && (
-              <div className="no-print no-pdf flex flex-wrap items-center justify-between gap-2.5 bg-slate-50 border border-slate-200 p-2.5 rounded-lg text-xs animate-fade-in select-none">
-                <div className="flex items-center gap-2 flex-1 min-w-[260px]">
-                  <Users className="w-4 h-4 text-[#2CB1C9] shrink-0" />
-                  <span className="font-extrabold text-[10px] uppercase tracking-wider text-slate-700 whitespace-nowrap">
-                    Elegir del Directorio:
-                  </span>
-                  {contactos.length > 0 ? (
-                    <select
-                      className="bg-white border border-slate-300 rounded-md px-2.5 py-1.5 text-xs text-slate-800 font-semibold focus:outline-none focus:border-[#2CB1C9] max-w-sm cursor-pointer shadow-xs transition-colors"
-                      value=""
-                      onChange={(e) => {
-                        const selected = contactos.find(c => c.nombre === e.target.value);
-                        if (selected) handleSelectContacto(selected);
-                      }}
-                    >
-                      <option value="">-- Cargar cliente guardado ({contactos.length} disponibles) --</option>
-                      {contactos.map((cont, cIdx) => (
-                        <option key={cIdx} value={cont.nombre}>
-                          🏢 {cont.nombre} {cont.ruc ? `[RUC: ${cont.ruc}]` : ""} {cont.contacto ? `(${cont.contacto})` : ""}
-                        </option>
-                      ))}
-                    </select>
+              <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-x-5 gap-y-3.5 print:gap-y-2">
+                {/* Empresa / Razón Social */}
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1 select-none">
+                    Empresa o razón social
+                  </label>
+                  {isDocumentClean ? (
+                    <p className="text-sm font-bold text-[#0F1829] select-all leading-snug">
+                      {cliente.nombre || "Sin especificar"}
+                    </p>
                   ) : (
-                    <span className="text-[11px] text-slate-400 italic">
-                      Directorio vacío. Escribe los datos abajo y pulsa "GUARDAR EN DIRECTORIO".
+                    <input
+                      type="text"
+                      placeholder="Ej. Constructora Andina S.A.C."
+                      value={cliente.nombre}
+                      onChange={(e) => setCliente({ ...cliente, nombre: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none theme-outline transition-colors"
+                    />
+                  )}
+                </div>
+
+                {/* Persona de Contacto */}
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1 select-none">
+                    Persona de contacto
+                  </label>
+                  {isDocumentClean ? (
+                    <p className="text-sm font-semibold text-slate-800 select-all leading-snug">
+                      {cliente.contacto || "Sin especificar"}
+                    </p>
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder="Nombre del contacto"
+                      value={cliente.contacto}
+                      onChange={(e) => setCliente({ ...cliente, contacto: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none theme-outline transition-colors"
+                    />
+                  )}
+                </div>
+
+                {/* RUC / DNI */}
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1 select-none">
+                    RUC / DNI
+                  </label>
+                  {isDocumentClean ? (
+                    <p className="text-sm font-semibold text-slate-800 font-mono tabular-nums select-all leading-snug">
+                      {cliente.ruc || "Sin especificar"}
+                    </p>
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder="Ej. 20601234567"
+                      value={cliente.ruc}
+                      onChange={(e) => setCliente({ ...cliente, ruc: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none theme-outline transition-colors"
+                    />
+                  )}
+                </div>
+
+                {/* Teléfono / Celular */}
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1 select-none">
+                    Teléfono / Celular
+                  </label>
+                  {isDocumentClean ? (
+                    <p className="text-sm font-semibold text-slate-800 tabular-nums select-all leading-snug">
+                      {cliente.telefono || "Sin especificar"}
+                    </p>
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder="Ej. 987 654 321"
+                      value={cliente.telefono}
+                      onChange={(e) => setCliente({ ...cliente, telefono: e.target.value })}
+                      className="w-full h-10 px-3 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none theme-outline transition-colors"
+                    />
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* SECCIÓN 2: PROYECTO */}
+            <section className="space-y-2.5">
+              <div className="pb-1 select-none">
+                <h2 className="border-l-4 theme-border-l pl-3.5 text-xs font-extrabold tracking-wider uppercase text-slate-800">
+                  Proyecto
+                </h2>
+              </div>
+              {isDocumentClean ? (
+                <p className="text-sm sm:text-base font-extrabold theme-text bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 rounded-lg uppercase tracking-wide select-all leading-snug">
+                  {proyecto || "Sujeto a proyecto o campaña publicitaria"}
+                </p>
+              ) : (
+                <input
+                  type="text"
+                  placeholder="Ej. Impresión de material corporativo y señalética"
+                  value={proyecto}
+                  onChange={(e) => setProyecto(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-semibold bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none theme-outline transition-colors"
+                />
+              )}
+            </section>
+
+            {/* SECCIÓN 3: DETALLE DE SERVICIOS */}
+            <section className="space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1 select-none">
+                <div className="flex items-center gap-2.5">
+                  <h2 className="border-l-4 theme-border-l pl-3.5 text-xs font-extrabold tracking-wider uppercase text-slate-800">
+                    Detalle de servicios
+                  </h2>
+                  {confirmedOrNotEmptyItems.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#2CB1C9]/15 text-[#0c6879] text-[11px] font-bold tabular-nums">
+                      {confirmedOrNotEmptyItems.length}{" "}
+                      {confirmedOrNotEmptyItems.length === 1 ? "ítem" : "ítems"}
                     </span>
                   )}
                 </div>
-                <button 
-                  type="button"
-                  onClick={() => setDirectoryModalOpen(true)}
-                  className="text-[10.5px] font-black text-[#2CB1C9] hover:underline flex items-center gap-1 cursor-pointer uppercase tracking-wider"
-                >
-                  <span>Abrir catálogo de clientes</span>
-                  <span>↗</span>
-                </button>
-              </div>
-            )}
-            
-            <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-4 print:gap-6">
-              
-              {/* Column 1 info inputs */}
-              <div className="space-y-3 text-xs">
-                <div>
-                  {isDocumentClean ? (
-                    <div className="py-2.5 px-1 border-b border-transparent text-[#0F1829]">
-                      <p className="text-[10px] text-slate-400 font-bold uppercase select-none">Empresa / Razón Social</p>
-                      <p className="font-semibold text-slate-800 select-all">{cliente.nombre || "-(Sin especificar)-"}</p>
-                    </div>
-                  ) : (
-                    <input 
-                      type="text" 
-                      placeholder="Empresa / Razón Social" 
-                      value={cliente.nombre}
-                      onChange={(e) => {
-                        const newCli = { ...cliente, nombre: e.target.value };
-                        setCliente(newCli);
-                      }}
-                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded focus:border-slate-550 focus:outline-none transition-all placeholder:text-slate-400 font-medium font-sans theme-outline"
-                    />
-                  )}
-                </div>
 
-                <div>
-                  {isDocumentClean ? (
-                    <div className="py-2.5 print:py-0 px-1 border-b border-transparent text-[#0F1829]">
-                      <p className="text-[10px] text-slate-400 font-bold uppercase select-none">RUC / DNI</p>
-                      <p className="font-semibold text-slate-800 font-mono select-all">{cliente.ruc || "-(Sin especificar)-"}</p>
-                    </div>
-                  ) : (
-                    <input 
-                      type="text" 
-                      placeholder="RUC / DNI" 
-                      value={cliente.ruc}
-                      onChange={(e) => {
-                        const newCli = { ...cliente, ruc: e.target.value };
-                        setCliente(newCli);
-                      }}
-                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded focus:border-slate-550 focus:outline-none transition-all placeholder:text-slate-400 font-medium theme-outline"
-                    />
-                  )}
-                </div>
-              </div>
-
-              {/* Column 2 info inputs */}
-              <div className="space-y-3 text-xs print:space-y-1">
-                <div>
-                  {isDocumentClean ? (
-                    <div className="py-2.5 print:py-0 px-1 border-b border-transparent text-[#0F1829]">
-                      <p className="text-[10px] text-slate-400 font-bold uppercase select-none">Nombre de Contacto</p>
-                      <p className="font-semibold text-slate-800 select-all">{cliente.contacto || "-(Sin especificar)-"}</p>
-                    </div>
-                  ) : (
-                    <input 
-                      type="text" 
-                      placeholder="Nombre de Contacto" 
-                      value={cliente.contacto}
-                      onChange={(e) => {
-                        const newCli = { ...cliente, contacto: e.target.value };
-                        setCliente(newCli);
-                      }}
-                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded focus:border-slate-550 focus:outline-none transition-all placeholder:text-slate-400 font-medium theme-outline"
-                    />
-                  )}
-                </div>
-
-                <div>
-                  {isDocumentClean ? (
-                    <div className="py-2.5 print:py-0 px-1 border-b border-transparent text-[#0F1829]">
-                      <p className="text-[10px] text-slate-400 font-bold uppercase select-none">Teléfono / Celular</p>
-                      <p className="font-semibold text-slate-800 select-all">{cliente.telefono || "-(Sin especificar)-"}</p>
-                    </div>
-                  ) : (
-                    <input 
-                      type="text" 
-                      placeholder="Teléfono / Celular" 
-                      value={cliente.telefono}
-                      onChange={(e) => {
-                        const newCli = { ...cliente, telefono: e.target.value };
-                        setCliente(newCli);
-                      }}
-                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded focus:border-slate-550 focus:outline-none transition-all placeholder:text-slate-400 font-medium theme-outline"
-                    />
-                  )}
-                </div>
-              </div>
-
-            </div>
-          </div>
-
-          {/* PROYECTO */}
-          <div className="pt-2 border-t border-slate-100 flex flex-col gap-2">
-            <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2 border-l-4 theme-border-l pl-3.5 select-none animate-fade-in">
-              PROYECTO:
-            </h2>
-            <div>
-              {isDocumentClean ? (
-                <p className="text-sm font-extrabold theme-text bg-slate-50 py-3 print:py-1 px-4 print:px-2 rounded-lg select-all inline-block uppercase leading-snug">
-                  {proyecto || "-(Sujeto a Proyecto o Campaña Publicitaria)-"}
-                </p>
-              ) : (
-                <input 
-                  type="text" 
-                  placeholder="Nombre del proyecto o campaña publicitaria" 
-                  value={proyecto}
-                  onChange={(e) => {
-                    setProyecto(e.target.value);
-                  }}
-                  className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded focus:border-slate-500 focus:outline-none transition-all placeholder:text-slate-400 font-medium uppercase font-sans tracking-wide theme-outline"
-                />
-              )}
-            </div>
-          </div>
-
-          {/* DETALLE DE SERVICIOS */}
-          <div className="pt-2 border-t border-slate-100 space-y-3">
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 select-none">
-              <div className="flex items-center gap-2.5">
-                <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2 border-l-4 theme-border-l pl-3.5 leading-none">
-                  DETALLE DE SERVICIOS
-                </h2>
                 {!isDocumentClean && (
                   <button
                     type="button"
                     onClick={() => handleOpenAddItemModal()}
-                    className="no-print no-pdf bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-[11px] px-3 py-1 rounded-md transition-all cursor-pointer flex items-center gap-1.5 shadow-sm active:scale-95 uppercase tracking-wide"
-                    title="Agregar nuevo ítem / producto"
+                    className="no-print no-pdf h-9 px-4 rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 text-xs font-black uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                    title="Agregar nuevo producto o servicio"
                   >
-                    <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                    <span>Agregar</span>
+                    <Plus className="w-4 h-4 stroke-[2.5]" />
+                    <span>Agregar ítem</span>
                   </button>
                 )}
               </div>
+
+              {/* Plantillas rápidas compactas */}
               {!isDocumentClean && (
-                <div className="no-print no-pdf flex flex-wrap items-center gap-1 bg-slate-50 p-1 rounded-md border border-slate-200/50">
-                  <span className="text-[9px] text-slate-400 font-extrabold uppercase mr-1 px-1">Rápidos:</span>
+                <div className="no-print no-pdf flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-200 px-3 py-2.5 rounded-lg select-none">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mr-1">
+                    Rápidos:
+                  </span>
                   {POPULAR_CHIPS.map((chip) => (
                     <button
                       key={chip.label}
+                      type="button"
                       onClick={() => handleQuickAddChip(chip)}
-                      className="text-[10px] font-extrabold bg-white hover:bg-slate-100 text-slate-600 px-2 py-0.5 rounded transition-all cursor-pointer border border-slate-250 active:scale-95 shadow-sm hover:text-slate-900"
+                      className="h-7 px-2.5 text-xs font-semibold bg-white hover:bg-[#2CB1C9]/15 text-slate-700 hover:text-[#040D16] rounded-md border border-slate-200 hover:border-[#2CB1C9] transition-colors whitespace-nowrap cursor-pointer"
                       title={`Agregar: ${chip.desc}`}
                     >
                       {chip.label}
@@ -3527,437 +3369,577 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   ))}
                 </div>
               )}
-            </div>
 
-            {/* If empty in editor mode */}
-            {confirmedOrNotEmptyItems.length === 0 ? (
-              <div className="border border-dashed border-slate-300 rounded-xl bg-slate-50/60 p-8 text-center space-y-3">
-                <div className="w-12 h-12 mx-auto rounded-xl bg-[#2CB1C9]/15 text-[#2CB1C9] flex items-center justify-center border border-[#2CB1C9]/30">
-                  <FileText className="w-6 h-6" />
+              {/* Estado vacío */}
+              {confirmedOrNotEmptyItems.length === 0 ? (
+                <div className="border-2 border-dashed border-slate-300 rounded-xl bg-slate-50/60 px-6 py-10 text-center space-y-3">
+                  <FileText className="w-8 h-8 text-[#2CB1C9]/70 mx-auto" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-800">
+                      Aún no hay productos o servicios agregados
+                    </p>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Agrega un ítem manualmente o selecciona una plantilla rápida para comenzar la cotización.
+                    </p>
+                  </div>
+                  {!isDocumentClean && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAddItemModal()}
+                      className="no-print no-pdf h-9 px-4 rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 text-xs font-black uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                    >
+                      <Plus className="w-4 h-4 stroke-[2.5]" />
+                      <span>Agregar primer ítem</span>
+                    </button>
+                  )}
                 </div>
-                <div>
-                  <p className="text-xs font-black text-slate-700 uppercase tracking-wider">
-                    No hay productos o servicios agregados
-                  </p>
-                  <p className="text-[11px] text-slate-500 max-w-sm mx-auto mt-0.5 font-sans">
-                    Haz clic en <strong>"Agregar"</strong> para registrar el producto o servicio en la ventana emergente con amplio espacio de lectura y edición.
-                  </p>
-                </div>
-                {!isDocumentClean && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenAddItemModal()}
-                    className="no-print no-pdf bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-5 py-2.5 rounded-xl transition-all cursor-pointer inline-flex items-center gap-2 shadow-sm active:scale-95 uppercase tracking-wider"
+              ) : (
+                <>
+                  {/* Tabla comercial (Desktop siempre + Vista previa / PDF / Impresión siempre) */}
+                  <div
+                    className={`${
+                      isDocumentClean ? "block" : "hidden md:block print:block"
+                    } overflow-x-auto rounded-lg border border-slate-200 bg-white`}
                   >
-                    <Plus className="w-4 h-4 stroke-[3]" />
-                    <span>+ Agregar Ítem</span>
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 select-none">
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[5%] text-center font-sans text-[10px] uppercase">Ítem</th>
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[48%] font-sans text-[10px] uppercase">Descripción</th>
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[8%] text-center font-sans text-[10px] uppercase">Cant.</th>
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[12%] font-sans text-[10px] uppercase">Unidad</th>
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[13%] text-right font-sans text-[10px] uppercase">P. Unit.</th>
-                      <th className="p-3 print:p-1.5 font-semibold text-slate-500 w-[14%] text-right font-sans text-[10px] uppercase">Subtotal</th>
-                      {!isDocumentClean && <th className="p-3 w-[12%] no-print no-pdf text-right pr-4 font-sans text-[10px] uppercase text-slate-400">Acciones</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-slate-700">
-                    {confirmedOrNotEmptyItems.map((item, idx) => {
-                      const rowNumber = idx + 1;
-                      const isEven = rowNumber % 2 === 0;
-                      
-                      return (
-                        <tr 
-                          key={item.id}
-                          className={`${isEven ? "bg-slate-50/20" : "bg-white"} transition-all group hover:bg-cyan-50/20`}
-                        >
-                          {/* Number */}
-                          <td className="p-3 print:p-1.5 text-center text-slate-400 font-mono font-medium">{rowNumber}</td>
-   
-                          {/* Product / service description */}
-                          <td className="p-3 print:p-1.5">
-                            <div className="text-slate-850 py-1 select-all font-medium whitespace-pre-line leading-relaxed text-[11.5px]">
-                              {item.producto}
-                            </div>
-                          </td>
-   
-                          {/* Quantity */}
-                          <td className="p-3 print:p-1.5 text-center">
-                            <span className="font-semibold font-sans text-[11.5px]">{item.cantidad}</span>
-                          </td>
-   
-                          {/* Unit */}
-                          <td className="p-3 print:p-1.5">
-                            <span className="font-semibold text-slate-500 text-[11px]">{item.unidad}</span>
-                          </td>
-   
-                          {/* Unit Price */}
-                          <td className="p-3 print:p-1.5 text-right">
-                            <span className="font-semibold font-sans text-[11.5px]">{moneda} {(item.valorUnitario || 0).toFixed(2)}</span>
-                          </td>
-   
-                          {/* Subtotal */}
-                          <td className="p-3 print:p-1.5 text-right font-sans font-bold text-slate-850 text-[11.5px]">
-                            {moneda} {((item.cantidad || 0) * (item.valorUnitario || 0)).toFixed(2)}
-                          </td>
-   
-                          {/* Action controls */}
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b-2 border-slate-200 select-none text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+                          <th className="py-2.5 px-3 print:p-2 w-[6%] text-center">N.°</th>
+                          <th className="py-2.5 px-3 print:p-2 w-[45%]">Descripción</th>
+                          <th className="py-2.5 px-3 print:p-2 w-[8%] text-center">Cant.</th>
+                          <th className="py-2.5 px-3 print:p-2 w-[11%]">Unidad</th>
+                          <th className="py-2.5 px-3 print:p-2 w-[14%] text-right">P. Unit.</th>
+                          <th className="py-2.5 px-3 print:p-2 w-[16%] text-right">Subtotal</th>
                           {!isDocumentClean && (
-                            <td className="no-print no-pdf p-1 px-3 text-right select-none">
-                              <div className="flex items-center gap-1 justify-end">
-                                
-                                {/* Move Row Up/Down */}
+                            <th className="py-2.5 px-3 w-[13%] no-print no-pdf text-right text-slate-500">
+                              Acciones
+                            </th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 text-slate-800">
+                        {confirmedOrNotEmptyItems.map((item, idx) => {
+                          const rowNumber = idx + 1;
+                          const rowSubtotal = (item.cantidad || 0) * (item.valorUnitario || 0);
+
+                          return (
+                            <tr
+                              key={item.id}
+                              className="bg-white hover:bg-cyan-50/25 transition-colors align-top"
+                            >
+                              <td className="py-3 px-3 print:p-2 text-center text-xs text-slate-400 font-mono font-semibold tabular-nums">
+                                {rowNumber}
+                              </td>
+
+                              <td className="py-3 px-3 print:p-2">
+                                <div className="text-[13px] print:text-[11.5px] text-slate-800 font-normal whitespace-pre-line leading-relaxed select-all">
+                                  {item.producto}
+                                </div>
+                              </td>
+
+                              <td className="py-3 px-3 print:p-2 text-center text-[13px] print:text-[11.5px] font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                                {item.cantidad}
+                              </td>
+
+                              <td className="py-3 px-3 print:p-2 text-xs text-slate-600 font-medium whitespace-nowrap">
+                                {item.unidad}
+                              </td>
+
+                              <td className="py-3 px-3 print:p-2 text-right text-[13px] print:text-[11.5px] font-medium text-slate-700 tabular-nums whitespace-nowrap">
+                                {moneda} {(item.valorUnitario || 0).toFixed(2)}
+                              </td>
+
+                              <td className="py-3 px-3 print:p-2 text-right text-[13px] print:text-[11.5px] font-bold text-[#040D16] tabular-nums whitespace-nowrap">
+                                {moneda} {rowSubtotal.toFixed(2)}
+                              </td>
+
+                              {!isDocumentClean && (
+                                <td className="no-print no-pdf py-2.5 px-3 text-right select-none whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1 justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleMoveItem(idx, "up")}
+                                      disabled={idx === 0}
+                                      className="h-7 w-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded disabled:opacity-25 cursor-pointer"
+                                      title="Mover hacia arriba"
+                                      aria-label="Mover ítem hacia arriba"
+                                    >
+                                      <ArrowUp className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleMoveItem(idx, "down")}
+                                      disabled={idx === confirmedOrNotEmptyItems.length - 1}
+                                      className="h-7 w-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded disabled:opacity-25 cursor-pointer"
+                                      title="Mover hacia abajo"
+                                      aria-label="Mover ítem hacia abajo"
+                                    >
+                                      <ArrowDown className="w-3.5 h-3.5" />
+                                    </button>
+
+                                    {/* Acciones agrupadas con diferenciación cromática: Editar (solo ícono), Copiar y Borrar */}
+                                    <div className="inline-flex items-center bg-slate-100 border border-slate-200 rounded-lg p-0.5 ml-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenEditItemModal(item)}
+                                        className="h-7 w-7 inline-flex items-center justify-center text-amber-600 hover:text-amber-700 hover:bg-amber-100/80 rounded-md transition-colors cursor-pointer"
+                                        title="Editar servicio"
+                                        aria-label="Editar servicio"
+                                      >
+                                        <Edit2 className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDuplicateItem(item.id)}
+                                        className="h-7 w-7 inline-flex items-center justify-center text-cyan-600 hover:text-cyan-700 hover:bg-cyan-100/80 rounded-md transition-colors cursor-pointer"
+                                        title="Copiar / Duplicar servicio"
+                                        aria-label="Copiar servicio"
+                                      >
+                                        <Copy className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveItem(item.id)}
+                                        className="h-7 w-7 inline-flex items-center justify-center text-rose-500 hover:text-rose-700 hover:bg-rose-100/80 rounded-md transition-colors cursor-pointer"
+                                        title="Eliminar servicio"
+                                        aria-label="Eliminar servicio"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Lista móvil optimizada (sin scroll horizontal al editar en celular) */}
+                  {!isDocumentClean && (
+                    <div className="md:hidden print:hidden no-print no-pdf rounded-lg border border-slate-200 bg-white divide-y divide-slate-200">
+                      {confirmedOrNotEmptyItems.map((item, idx) => {
+                        const rowNumber = idx + 1;
+                        const rowSubtotal = (item.cantidad || 0) * (item.valorUnitario || 0);
+
+                        return (
+                          <div key={item.id} className="p-3.5 space-y-2.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs font-mono font-bold theme-text tabular-nums shrink-0 pt-0.5">
+                                #{rowNumber}
+                              </span>
+                              <div className="flex-1 text-sm text-slate-800 whitespace-pre-line leading-relaxed">
+                                {item.producto}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                              <span className="text-slate-600 tabular-nums">
+                                {item.cantidad} {item.unidad} × {moneda}{" "}
+                                {(item.valorUnitario || 0).toFixed(2)}
+                              </span>
+                              <span className="text-sm font-extrabold text-[#040D16] tabular-nums">
+                                {moneda} {rowSubtotal.toFixed(2)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              <div className="inline-flex items-center gap-1">
                                 <button
                                   type="button"
                                   onClick={() => handleMoveItem(idx, "up")}
                                   disabled={idx === 0}
-                                  className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded disabled:opacity-20 cursor-pointer"
-                                  title="Mover hacia arriba"
+                                  className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-30 cursor-pointer"
+                                  aria-label="Mover hacia arriba"
                                 >
-                                  <ArrowUp className="w-3.5 h-3.5" />
+                                  <ArrowUp className="w-4 h-4" />
                                 </button>
-                                
                                 <button
                                   type="button"
                                   onClick={() => handleMoveItem(idx, "down")}
                                   disabled={idx === confirmedOrNotEmptyItems.length - 1}
-                                  className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded disabled:opacity-20 cursor-pointer"
-                                  title="Mover hacia abajo"
+                                  className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-30 cursor-pointer"
+                                  aria-label="Mover hacia abajo"
                                 >
-                                  <ArrowDown className="w-3.5 h-3.5" />
+                                  <ArrowDown className="w-4 h-4" />
                                 </button>
-
-                                {/* Grupo de acciones juntas: Editar (solo ícono), Copiar y Borrar */}
-                                <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200 ml-1">
-                                  {/* Edit Item - Solo Ícono */}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenEditItemModal(item)}
-                                    className="p-1 text-amber-600 hover:text-amber-800 hover:bg-amber-100/80 rounded transition-all cursor-pointer"
-                                    title="Editar servicio"
-                                  >
-                                    <Edit2 className="w-3.5 h-3.5" />
-                                  </button>
-
-                                  {/* Copy Item */}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDuplicateItem(item.id)}
-                                    className="p-1 text-cyan-600 hover:text-cyan-800 hover:bg-cyan-100/80 rounded transition-all cursor-pointer"
-                                    title="Copiar / Duplicar servicio"
-                                  >
-                                    <Copy className="w-3.5 h-3.5" />
-                                  </button>
-
-                                  {/* Remove Item */}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveItem(item.id)}
-                                    className="p-1 text-rose-500 hover:text-rose-700 hover:bg-rose-100/80 rounded transition-all cursor-pointer"
-                                    title="Eliminar servicio"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-
                               </div>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
 
-            {/* Bottom Add button */}
-            {!isDocumentClean && confirmedOrNotEmptyItems.length > 0 && (
-              <div className="no-print no-pdf flex flex-wrap items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleOpenAddItemModal()}
-                  className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-3.5 py-2 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 shadow-sm active:scale-95 uppercase tracking-wide"
-                >
-                  <Plus className="w-4 h-4 stroke-[3]" />
-                  <span>+ Agregar Ítem</span>
-                </button>
-                <span className="text-[11px] text-slate-500 font-sans">
-                  Total de ítems: <strong className="text-slate-800">{confirmedOrNotEmptyItems.length}</strong>
-                </span>
-              </div>
-            )}
-          </div>
-
-          {/* CONDITIONS AND TOTALS SPLIT BLOCK */}
-          <div className="grid grid-cols-1 md:grid-cols-10 print:grid-cols-10 gap-6 print:gap-8 pt-4 border-t border-slate-100">
-            
-            {/* Direct observations conditions text zone */}
-            <div className="md:col-span-6 print:col-span-6 space-y-2.5">
-              <div className="flex items-center justify-between border-l-4 theme-border-l pl-3.5 select-none">
-                <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
-                  CONDICIONES
-                </h2>
-                {!isDocumentClean && observaciones.trim().length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setObservaciones("");
-                      showNotification("Cajón de condiciones vaciado.", "info");
-                    }}
-                    className="no-print no-pdf text-[10px] text-rose-600 hover:text-rose-700 hover:bg-rose-50 px-2 py-0.5 rounded font-bold transition-all cursor-pointer flex items-center gap-1 border border-rose-200"
-                    title="Vaciar cajón de texto de condiciones"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>Vaciar Texto</span>
-                  </button>
-                )}
-              </div>
-
-              {isDocumentClean ? (
-                <div className="text-[10px] text-slate-700 font-medium leading-relaxed bg-slate-50/50 p-3.5 print:p-2 rounded border border-slate-200/50 whitespace-pre-line select-text">
-                  {observaciones.trim() || "-(Sin condiciones particulares especificadas)-"}
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <textarea 
-                    rows={4} 
-                    placeholder="Escribe aquí las condiciones particulares o selecciona cláusulas de abajo..."
-                    value={observaciones}
-                    onChange={(e) => {
-                      setObservaciones(e.target.value);
-                    }}
-                    className="w-full text-xs p-3 bg-white border border-slate-300 rounded focus:border-slate-550 focus:outline-none transition-all placeholder:text-slate-400 leading-relaxed font-sans font-medium"
-                  />
-                  
-                  {/* Cláusulas por Categoría */}
-                  <div className="clause-builder no-print no-pdf bg-slate-50 border border-slate-200/80 p-2.5 rounded-lg text-[10px] select-none space-y-2 shadow-2xs">
-                    {/* Categorías agrupadas */}
-                    {[
-                      { key: "pago", title: "Forma de Pago" },
-                      { key: "entrega", title: "Tiempo Entrega" },
-                      { key: "validez", title: "Validez Oferta" },
-                      { key: "aprobacion", title: "Visto Bueno" },
-                      { key: "ajustes", title: "Ajustes / Cambios" },
-                      { key: "envio", title: "Entrega / Envío" }
-                    ].map(catGroup => {
-                      const clausulasDeCat = CONDICIONES_CLAUSULAS.filter(c => c.categoria === catGroup.key);
-                      if (!clausulasDeCat.length) return null;
-
-                      return (
-                        <div key={catGroup.key} className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
-                          <span className="text-[9px] font-bold text-slate-400 min-w-[95px] shrink-0 uppercase tracking-tight">
-                            {catGroup.title}:
-                          </span>
-                          <div className="flex flex-wrap gap-1">
-                            {clausulasDeCat.map((cl) => {
-                              const isPresent = observaciones.includes(cl.text.trim());
-                              return (
+                              {/* Acciones juntas cromáticas: Editar (solo ícono), Copiar y Borrar */}
+                              <div className="inline-flex items-center bg-slate-100 border border-slate-200 rounded-lg p-0.5">
                                 <button
-                                  key={cl.label}
                                   type="button"
-                                  onClick={() => handleApplyConditionClause(cl.categoria, cl.text)}
-                                  className={`px-2 py-0.5 rounded text-[9.5px] font-semibold transition-all cursor-pointer border flex items-center gap-1 ${
-                                    isPresent
-                                      ? "bg-[#2CB1C9] text-white border-[#2CB1C9] shadow-xs font-bold"
-                                      : "bg-white text-slate-700 hover:bg-slate-100 border-slate-250 hover:border-slate-350"
-                                  }`}
-                                  title={isPresent ? "Haz clic para quitar esta cláusula" : `Haz clic para seleccionar (${catGroup.title})`}
+                                  onClick={() => handleOpenEditItemModal(item)}
+                                  className="h-9 w-10 inline-flex items-center justify-center text-amber-600 hover:bg-amber-100/80 rounded-md cursor-pointer"
+                                  title="Editar servicio"
+                                  aria-label="Editar servicio"
                                 >
-                                  {isPresent && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                                  <span>{cl.label}</span>
+                                  <Edit2 className="w-4 h-4" />
                                 </button>
-                              );
-                            })}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDuplicateItem(item.id)}
+                                  className="h-9 w-10 inline-flex items-center justify-center text-cyan-600 hover:bg-cyan-100/80 rounded-md cursor-pointer"
+                                  title="Copiar servicio"
+                                  aria-label="Copiar servicio"
+                                >
+                                  <Copy className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveItem(item.id)}
+                                  className="h-9 w-10 inline-flex items-center justify-center text-rose-500 hover:bg-rose-100/80 rounded-md cursor-pointer"
+                                  title="Eliminar servicio"
+                                  aria-label="Eliminar servicio"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
-            </div>
+            </section>
 
-            {/* Totals table calculations */}
-            <div className="md:col-span-4 print:col-span-4 flex flex-col justify-start">
-              <div className="border border-slate-200 rounded overflow-hidden select-none">
-                
-                {/* Subtotal */}
-                <div className="flex items-center justify-between p-2.5 print:p-1.5 bg-slate-50/50 border-b border-slate-200">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Subtotal</span>
-                  <span className="text-xs font-bold text-slate-700 font-sans">{moneda} {subtotal.toFixed(2)}</span>
+            {/* SECCIÓN 4: OBSERVACIONES Y RESUMEN DE IMPORTES */}
+            <section className="grid grid-cols-1 md:grid-cols-12 print:grid-cols-12 gap-6 print:gap-8 pt-5 border-t border-slate-200">
+              {/* Observaciones y condiciones */}
+              <div className="md:col-span-7 print:col-span-7 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 select-none">
+                  <h2 className="border-l-4 theme-border-l pl-3.5 text-xs font-extrabold tracking-wider uppercase text-slate-800">
+                    Condiciones y observaciones
+                  </h2>
+                  {!isDocumentClean && (
+                    <div className="no-print no-pdf flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowQuickClauses((v) => !v)}
+                        className={`h-7 px-2.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                          showQuickClauses
+                            ? "border-[#2CB1C9] bg-[#2CB1C9]/15 text-[#0c6879]"
+                            : "border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
+                        }`}
+                      >
+                        <span>Cláusulas rápidas</span>
+                        {showQuickClauses ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      {observaciones.trim().length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setObservaciones("");
+                            showNotification("Observaciones vaciadas.", "info");
+                          }}
+                          className="h-7 px-2.5 rounded-lg text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors cursor-pointer"
+                          title="Vaciar texto de condiciones"
+                        >
+                          Vaciar texto
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                {/* Promotional Discount line */}
-                {discountPercentage > 0 && (
-                  <div className="flex items-center justify-between p-2.5 print:p-1.5 bg-rose-50/40 border-b border-rose-100 text-rose-700 font-medium transition-all duration-300 animate-fade-in">
-                    <span className="text-[10px] uppercase font-bold tracking-wider">Descuento ({discountPercentage}%)</span>
-                    <span className="text-xs font-bold font-sans">-{moneda} {discountAmount.toFixed(2)}</span>
+                {isDocumentClean ? (
+                  <div className="text-xs print:text-[10.5px] text-slate-700 leading-relaxed bg-slate-50/70 p-3.5 print:p-2.5 rounded-lg border border-slate-200/80 whitespace-pre-line select-text">
+                    {observaciones.trim() || "Sin condiciones particulares especificadas."}
                   </div>
-                )}
+                ) : (
+                  <div className="space-y-3">
+                    <textarea
+                      rows={5}
+                      placeholder="Escribe aquí las condiciones comerciales, plazos de entrega o notas adicionales..."
+                      value={observaciones}
+                      onChange={(e) => setObservaciones(e.target.value)}
+                      className="w-full p-3 text-[13px] bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 leading-relaxed focus:outline-none theme-outline transition-colors resize-y"
+                    />
 
-                {/* Tax level toggling */}
-                <div className="flex items-center justify-between p-2.5 border-b border-slate-200 bg-white">
-                  <div className="flex flex-col text-left">
-                    <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1.5 label-chk">
-                      <span>IGV ({taxRate}%)</span>
-                      {!isDocumentClean && (
-                        <input 
-                          type="checkbox" 
-                          checked={igvActivo}
-                          onChange={(e) => {
-                            setIgvActivo(e.target.checked);
-                          }}
-                          className="w-3.5 h-3.5 rounded border-slate-300 text-slate-700 accent-checkbox cursor-pointer no-print no-pdf"
-                        />
-                      )}
-                    </span>
-                    {!isDocumentClean && igvActivo && (
-                      <div className="no-print no-pdf flex items-center gap-1 mt-1 text-[10px] text-slate-500">
-                        <span>Tasa:</span>
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          value={taxRate}
-                          onChange={(e) => setTaxRate(Number(e.target.value))}
-                          className="w-10 bg-transparent border-b border-dashed border-slate-300 text-center focus:outline-none focus:border-[#2CB1C9] font-sans text-[10px] p-0 font-bold"
-                          title="Editar tasa impositiva (%)"
-                        />
-                        <span>%</span>
+                    {/* Selector de cláusulas rápidas (plegable para mantener limpia la interfaz) */}
+                    {showQuickClauses && (
+                      <div className="clause-builder no-print no-pdf bg-slate-50 border border-slate-200 p-3 rounded-lg select-none space-y-2.5">
+                        {[
+                          { key: "pago", title: "Forma de pago" },
+                          { key: "entrega", title: "Plazo de entrega" },
+                          { key: "validez", title: "Validez" },
+                          { key: "aprobacion", title: "Visto bueno" },
+                          { key: "ajustes", title: "Ajustes" },
+                          { key: "envio", title: "Envío" },
+                        ].map((catGroup) => {
+                          const clausulasDeCat = CONDICIONES_CLAUSULAS.filter(
+                            (c) => c.categoria === catGroup.key
+                          );
+                          if (!clausulasDeCat.length) return null;
+
+                          return (
+                            <div
+                              key={catGroup.key}
+                              className="flex flex-col sm:flex-row sm:items-start gap-1.5 sm:gap-3"
+                            >
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 sm:w-28 shrink-0 sm:pt-1.5">
+                                {catGroup.title}
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {clausulasDeCat.map((cl) => {
+                                  const isPresent = observaciones.includes(cl.text.trim());
+                                  return (
+                                    <button
+                                      key={cl.label}
+                                      type="button"
+                                      onClick={() =>
+                                        handleApplyConditionClause(cl.categoria, cl.text)
+                                      }
+                                      className={`h-7 px-2.5 rounded-md text-xs transition-colors cursor-pointer border inline-flex items-center gap-1 ${
+                                        isPresent
+                                          ? "bg-[#2CB1C9] text-white border-[#2CB1C9] font-bold shadow-xs"
+                                          : "bg-white text-slate-700 hover:bg-cyan-50/60 hover:border-[#2CB1C9]/60 border-slate-200 font-medium"
+                                      }`}
+                                      title={
+                                        isPresent
+                                          ? "Quitar esta cláusula"
+                                          : `Agregar (${catGroup.title})`
+                                      }
+                                    >
+                                      {isPresent && (
+                                        <Check className="w-3 h-3 text-white stroke-[2.5]" />
+                                      )}
+                                      <span>{cl.label}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
-                  <span className="text-xs font-bold text-slate-700 font-sans">
-                    {igvActivo ? `${moneda} ${igv.toFixed(2)}` : `${moneda} 0.00`}
-                  </span>
-                </div>
-
-                {/* Big summary line total */}
-                <div className="flex items-center justify-between p-3.5 print:p-2 bg-slate-50 border-t-[3px] border-solid theme-border text-[#040D16]">
-                  <span className="text-xs font-extrabold uppercase tracking-widest text-[#040D16] font-sans">Total Final</span>
-                  <span className="text-sm font-black font-sans theme-text">{moneda} {total.toFixed(2)}</span>
-                </div>
-
+                )}
               </div>
-            </div>
 
+              {/* Resumen de importes */}
+              <div className="md:col-span-5 print:col-span-5 flex flex-col justify-start space-y-2">
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-xs select-none">
+                  {/* Subtotal */}
+                  <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50/50 border-b border-slate-100">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Subtotal
+                    </span>
+                    <span className="text-sm font-bold text-slate-800 tabular-nums">
+                      {moneda} {subtotal.toFixed(2)}
+                    </span>
+                  </div>
+
+                  {/* Descuento */}
+                  {discountPercentage > 0 && (
+                    <div className="flex items-center justify-between px-4 py-2.5 bg-rose-50/50 border-b border-rose-100 text-rose-700">
+                      <span className="text-xs font-bold uppercase tracking-wider">
+                        Descuento ({discountPercentage}%)
+                      </span>
+                      <span className="text-sm font-bold tabular-nums">
+                        -{moneda} {discountAmount.toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* IGV */}
+                  <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200">
+                    <div className="flex flex-col">
+                      <label className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600 cursor-pointer">
+                        {!isDocumentClean && (
+                          <input
+                            type="checkbox"
+                            checked={igvActivo}
+                            onChange={(e) => setIgvActivo(e.target.checked)}
+                            className="w-4 h-4 rounded border-slate-300 accent-checkbox cursor-pointer no-print no-pdf"
+                          />
+                        )}
+                        <span className="tabular-nums">IGV ({taxRate}%)</span>
+                      </label>
+                      {!isDocumentClean && igvActivo && (
+                        <div className="no-print no-pdf flex items-center gap-1 mt-1 pl-6 text-[11px] text-slate-500">
+                          <span>Tasa:</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            value={taxRate}
+                            onChange={(e) => setTaxRate(Number(e.target.value))}
+                            className="w-11 bg-transparent border-b border-dashed theme-border text-center focus:outline-none text-[11px] font-bold text-slate-700 tabular-nums"
+                            title="Editar tasa impositiva (%)"
+                          />
+                          <span>%</span>
+                        </div>
+                      )}
+                    </div>
+                    <span className="text-sm font-bold text-slate-800 tabular-nums">
+                      {igvActivo ? `${moneda} ${igv.toFixed(2)}` : `${moneda} 0.00`}
+                    </span>
+                  </div>
+
+                  {/* Total Final con color de acento personalizable */}
+                  <div className="flex items-baseline justify-between px-4 py-4 bg-slate-50 border-t-[3px] border-solid theme-border">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                      Total final
+                    </span>
+                    <span className="text-xl sm:text-2xl print:text-lg font-black tracking-tight theme-text tabular-nums">
+                      {moneda} {total.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+
+                {!isDocumentClean && (
+                  <div className="no-print no-pdf flex items-center justify-between px-1 text-[11px] text-slate-500">
+                    <span>
+                      Moneda: <strong className="text-slate-700">{moneda === "S/" ? "Soles" : moneda === "$" ? "Dólares" : "Euros"}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowDbSettings(true)}
+                      className="theme-text hover:underline font-bold transition-colors cursor-pointer"
+                    >
+                      Cambiar moneda, color o descuento
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
           </div>
         </div>
-        </div>
 
-        {/* PIE DE PÁGINA (Estilo limpio blanco con línea superior cyan de canto a canto) */}
+        {/* PIE DE PÁGINA DEL DOCUMENTO */}
         <div className="print-fixed-footer w-full">
-          <div className="bg-white text-slate-700 p-6 sm:px-8 sm:py-5 print:px-8 print:py-4 flex flex-col sm:flex-row print:flex-row items-start sm:items-center print:items-center justify-between border-t-[3px] border-solid border-[#2CB1C9] gap-4 select-none">
-            <div className="text-left sm:text-left print:text-left text-[10.5px] space-y-1 text-slate-600 font-medium">
-              {bancoSoles && <p><strong>BCP Soles:</strong> {bancoSoles} {cciSoles && <>| <strong>CCI:</strong> {cciSoles}</>}</p>}
-              {bancoDolares && <p><strong>ScotiaBank Dólares:</strong> {bancoDolares} {cciDolares && <>| <strong>CCI:</strong> {cciDolares}</>}</p>}
-              {detracciones && <p><strong>Detracciones BN:</strong> {detracciones}</p>}
+          <div className="bg-white text-slate-600 px-5 py-4 sm:px-8 sm:py-5 print:px-8 print:py-4 flex flex-col sm:flex-row print:flex-row items-start sm:items-center print:items-center justify-between border-t-[3px] border-solid theme-border gap-4 select-none">
+            <div className="text-left text-[11px] space-y-1 text-slate-600 tabular-nums">
+              {bancoSoles && (
+                <p>
+                  <strong className="text-slate-800">BCP Soles:</strong> {bancoSoles}
+                  {cciSoles && (
+                    <>
+                      {" "}· <strong className="text-slate-800">CCI:</strong> {cciSoles}
+                    </>
+                  )}
+                </p>
+              )}
+              {bancoDolares && (
+                <p>
+                  <strong className="text-slate-800">Scotiabank Dólares:</strong> {bancoDolares}
+                  {cciDolares && (
+                    <>
+                      {" "}· <strong className="text-slate-800">CCI:</strong> {cciDolares}
+                    </>
+                  )}
+                </p>
+              )}
+              {detracciones && (
+                <p>
+                  <strong className="text-slate-800">Detracciones BN:</strong> {detracciones}
+                </p>
+              )}
             </div>
-            <div className="text-left sm:text-right print:text-right text-[10.5px] leading-tight text-slate-600 shrink-0">
-              <p className="font-extrabold text-slate-900 uppercase text-xs leading-none mb-1">OBED GUEVARA</p>
-              <p className="flex items-center sm:justify-end gap-1 text-[#2CB1C9] font-bold"><i className='bx bxl-instagram text-xs' /> @one.estudiografico</p>
-              <p className="flex items-center sm:justify-end gap-1 text-slate-600 mt-0.5"><i className='bx bxl-whatsapp text-xs text-emerald-500' /> +51 991 820 589</p>
+
+            <div className="text-left sm:text-right print:text-right text-[11px] leading-snug text-slate-600 shrink-0">
+              <p className="font-extrabold text-[#040D16] text-xs mb-0.5 uppercase tracking-wide">
+                OBED GUEVARA
+              </p>
+              <p className="flex items-center sm:justify-end print:justify-end gap-1 theme-text font-bold">
+                <i className="bx bxl-instagram text-xs" />
+                <span>@one.estudiografico</span>
+              </p>
+              <p className="flex items-center sm:justify-end print:justify-end gap-1 text-slate-600 tabular-nums">
+                <i className="bx bxl-whatsapp text-xs text-emerald-500" />
+                <span>+51 991 820 589</span>
+              </p>
             </div>
           </div>
         </div>
-
       </div>
 
-      {/* 
-        ===========================================================
-        THE BOTONERA (Bottom actions bar matching their original UI)
-        =========================================================== 
-      */}
+      {/* BARRA DE ACCIONES INFERIOR (Distribución 2 zonas + diferenciación cromática original) */}
       {!previewMode && (
-        <div className="no-print print:hidden max-w-[900px] w-full mx-auto mt-6 flex flex-wrap items-center justify-between gap-2.5 px-1 pb-10">
-          <div className="flex items-center gap-2">
-            {editingQuoteId && (
-              <span className="inline-flex items-center gap-1.5 bg-cyan-50 text-cyan-800 border border-cyan-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
-                <Edit2 className="w-3 h-3" />
-                <span>Editando {editingQuoteId}</span>
-              </span>
-            )}
-          </div>
+        <div className="no-print print:hidden max-w-[920px] w-full mx-auto mt-5 pb-10">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-sm px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            {/* Acciones secundarias */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleLimpiarTodo}
+                className="h-10 px-3.5 rounded-lg bg-slate-400 hover:bg-slate-500 text-white text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+                title="Restablecer cotizador para una nueva propuesta"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Limpiar</span>
+              </button>
 
-          <div className="flex flex-wrap items-center justify-end gap-2.5 ml-auto">
-          <button 
-            type="button"
-            onClick={handleLimpiarTodo}
-            className="py-2.5 px-3.5 bg-slate-400 hover:bg-slate-500 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-slate-900/10 uppercase"
-            title="Restablecer cotizador para una nueva propuesta"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Limpiar</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => handleCloneQuote()}
+                className="h-10 px-3.5 rounded-lg bg-slate-600 hover:bg-slate-700 text-white text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+                title="Duplicar esta cotización con un nuevo número correlativo"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Clonar</span>
+              </button>
 
-          <button 
-            type="button"
-            onClick={() => handleCloneQuote()}
-            className="py-2.5 px-3.5 bg-slate-600 hover:bg-slate-700 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-slate-600/10 uppercase"
-            title="Duplicar / clonar esta cotización con un nuevo número correlativo"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            <span>Clonar</span>
-          </button>
+              <button
+                type="button"
+                onClick={handleOpenPdfPreviewFromEditor}
+                className="h-10 px-3.5 rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-white text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+                title="Abrir vista previa profesional del PDF A4 con texto real seleccionable"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Vista previa</span>
+              </button>
+            </div>
 
-          <button 
-            type="button"
-            onClick={() => handleSaveToDatabase()}
-            className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-700/10 uppercase"
-            title={
-              editingQuoteId
-                ? `Actualizar cotización ${editingQuoteId} en Google Drive y Google Sheets sin cambiar su número`
-                : "Guardar cotización en Google Drive, Google Sheets y copia local"
-            }
-          >
-            <Check className="w-3.5 h-3.5" />
-            <span>{editingQuoteId ? "Actualizar" : "Guardar DB"}</span>
-          </button>
+            {/* Acciones principales */}
+            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+              <button
+                type="button"
+                onClick={() => handleSaveToDatabase()}
+                className="h-10 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-none justify-center shadow-sm"
+                title={
+                  editingQuoteId
+                    ? `Actualizar cotización ${editingQuoteId} en Google Drive y Sheets`
+                    : "Guardar cotización en Google Drive, Sheets y copia local"
+                }
+              >
+                <Check className="w-4 h-4 stroke-[2.5]" />
+                <span>{editingQuoteId ? "Actualizar cotización" : "Guardar cotización"}</span>
+              </button>
 
-          <button 
-            type="button"
-            onClick={() => {
-              setHistoryOpen(true);
-              fetchHistory();
-            }}
-            className="py-2.5 px-3.5 bg-slate-700 hover:bg-slate-800 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-slate-700/10 uppercase"
-            title="Consultar historial de cotizaciones guardadas"
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>Historial</span>
-          </button>
-
-          <button 
-            type="button"
-            onClick={() => setPreviewMode(true)}
-            className="py-2.5 px-4 bg-[#2CB1C9] hover:bg-[#2CB1C9]/85 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-cyan-600/10 uppercase"
-            title="Vista previa del documento final"
-          >
-            <Eye className="w-3.5 h-3.5" />
-            <span>Vista Previa</span>
-          </button>
-
-          <button 
-            type="button"
-            onClick={() => handleDownloadDirectPDF()}
-            className="py-2.5 px-4 bg-[#040D16] hover:bg-black text-[#2CB1C9] border border-[#2CB1C9] font-black rounded-lg text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md uppercase active:scale-95"
-            title={`Descargar archivo PDF: ${getFullQuotationFilename()}.pdf`}
-          >
-            <Download className="w-4 h-4" />
-            <span>Descargar PDF</span>
-          </button>
-
+              <button
+                type="button"
+                onClick={() => handleDownloadDirectPDF()}
+                className="h-10 px-5 rounded-lg bg-[#040D16] hover:bg-black text-[#2CB1C9] border-2 border-[#2CB1C9] text-xs font-black uppercase tracking-wide inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-none justify-center shadow-md"
+                title={`Descargar archivo PDF: ${getFullQuotationFilename()}.pdf`}
+              >
+                <Download className="w-4 h-4" />
+                <span>Descargar PDF</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      {/* VISOR INTEGRADO DE VISTA PREVIA PDF REAL (@react-pdf/renderer + PDF.js) */}
+      <PdfPreviewModal
+        isOpen={pdfPreviewState.isOpen}
+        quote={pdfPreviewState.quote}
+        issuerDefaults={getCurrentIssuerDefaults()}
+        sourceLabel={pdfPreviewState.sourceLabel}
+        onClose={() => setPdfPreviewState((prev) => ({ ...prev, isOpen: false }))}
+        onNotify={showNotification}
+      />
 
       {/* REDESIGNED HISTORIAL DE COTIZACIONES MODAL */}
       <HistoryModal
@@ -3976,8 +3958,8 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         }}
         onOpenQuote={handleCargarQuote}
         onCloneQuote={handleCloneQuote}
+        onPreviewPdf={handleOpenPdfPreviewFromHistory}
         onDownloadPdf={(q) => {
-          setHistoryOpen(false);
           handleDownloadDirectPDF(q);
         }}
         onTrashQuote={handleTrashQuote}
@@ -4017,56 +3999,114 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
         formatCurrency={formatCurrency}
       />
 
-      {/* 
-        ===========================================================
-        MODAL AGREGAR / MODIFICAR ÍTEM (ESTILO SUNAT POP-UP)
-        =========================================================== 
-      */}
+      {/* VENTANA DE CONFIGURACIÓN UNIFICADA */}
+      <SettingsModal
+        isOpen={showDbSettings}
+        onClose={() => setShowDbSettings(false)}
+        themeColor={themeColor}
+        onChangeThemeColor={(val) => setThemeColor(val)}
+        moneda={moneda}
+        onChangeMoneda={(val) => setMoneda(val)}
+        discountPercentage={discountPercentage}
+        onChangeDiscount={(val) => setDiscountPercentage(val)}
+        taxRate={taxRate}
+        onChangeTaxRate={(val) => setTaxRate(val)}
+        currentQuoteStatus={currentQuoteStatus}
+        onChangeQuoteStatus={(val) => setCurrentQuoteStatus(val)}
+        bancoSoles={bancoSoles}
+        onChangeBancoSoles={(val) => setBancoSoles(val)}
+        cciSoles={cciSoles}
+        onChangeCciSoles={(val) => setCciSoles(val)}
+        bancoDolares={bancoDolares}
+        onChangeBancoDolares={(val) => setBancoDolares(val)}
+        cciDolares={cciDolares}
+        onChangeCciDolares={(val) => setCciDolares(val)}
+        detracciones={detracciones}
+        onChangeDetracciones={(val) => setDetracciones(val)}
+        authorizedEmail={AUTHORIZED_EMAIL}
+        defaultProjectId={defaultFirebaseConfig.projectId || ""}
+        defaultApiKey={defaultFirebaseConfig.apiKey || ""}
+        defaultAuthDomain={defaultFirebaseConfig.authDomain || ""}
+        dbSource={dbSource}
+        onSelectServerChannel={() => {
+          setDbSource("server");
+          localStorage.setItem("one_db_source", "server");
+          showNotification("Canal cambiado a Servidor API (legado)", "info");
+        }}
+        firebaseConfigStr={firebaseConfigStr}
+        onChangeFirebaseConfigStr={(val) => setFirebaseConfigStr(val)}
+        onResetFirebaseConfig={() => {
+          localStorage.removeItem("one_firebase_config_keys");
+          setFirebaseConfigStr("");
+          showNotification("Configuración de Firebase restablecida", "info");
+        }}
+        onSaveFirebaseConfig={() => {
+          if (!firebaseConfigStr.trim()) {
+            localStorage.removeItem("one_firebase_config_keys");
+            showNotification("Se usará la configuración por defecto de Firebase", "info");
+            return;
+          }
+          try {
+            JSON.parse(firebaseConfigStr);
+            localStorage.setItem("one_firebase_config_keys", firebaseConfigStr);
+            showNotification("Configuración de Firebase guardada correctamente", "success");
+          } catch {
+            showNotification("El JSON de Firebase no tiene un formato válido", "error");
+          }
+        }}
+      />
+
+      {/* MODAL AGREGAR / MODIFICAR ÍTEM */}
       {itemModalOpen && (
-        <div className="no-print print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-[3px] p-3 sm:p-4 transition-all animate-fade-in font-sans">
+        <div
+          className="no-print print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-2 sm:p-4 font-sans"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="item-modal-title"
+        >
           <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full flex flex-col overflow-hidden max-h-[92vh] border border-slate-200">
-            
-            {/* Modal Header */}
-            <div className="p-4 sm:p-5 border-b border-slate-800 bg-[#040D16] text-white flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="p-2.5 bg-[#2CB1C9]/20 text-[#2CB1C9] rounded-xl border border-[#2CB1C9]/30">
-                  {editingItemId ? <Edit2 className="w-5 h-5" /> : <Plus className="w-5 h-5 stroke-[2.5]" />}
+            {/* Encabezado corporativo */}
+            <header className="px-5 py-4 bg-[#040D16] text-white flex items-center justify-between gap-3 shrink-0 border-b-2 border-[#2CB1C9]/40">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-9 w-9 rounded-xl bg-[#2CB1C9]/15 border border-[#2CB1C9]/30 text-[#2CB1C9] flex items-center justify-center shrink-0">
+                  {editingItemId ? <Edit2 className="w-4 h-4" /> : <Plus className="w-5 h-5" />}
                 </div>
-                <div>
-                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
-                    <span>{editingItemId ? "Modificar Ítem / Producto" : "Agregar Ítem / Producto"}</span>
+                <div className="min-w-0">
+                  <h3
+                    id="item-modal-title"
+                    className="text-sm sm:text-base font-extrabold uppercase tracking-wide text-white"
+                  >
+                    {editingItemId ? "Editar servicio o producto" : "Agregar servicio o producto"}
                   </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    {editingItemId 
-                      ? "Lee, revisa y corrige la descripción y los datos del ítem con total comodidad." 
-                      : "Ingresa la descripción detallada, cantidad y precio del producto o servicio."}
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {editingItemId
+                      ? "Revisa y actualiza la descripción, unidad, cantidad y precio unitario."
+                      : "Ingresa los detalles, cantidad y valor unitario del servicio a cotizar."}
                   </p>
                 </div>
               </div>
-              <button 
+              <button
                 type="button"
                 onClick={() => setItemModalOpen(false)}
-                className="text-slate-400 hover:text-white transition-all cursor-pointer p-1.5 rounded-lg hover:bg-white/10"
-                title="Cerrar ventana"
+                aria-label="Cerrar ventana"
+                className="h-8 w-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
-            </div>
+            </header>
 
-            {/* Modal Scrollable Body */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 bg-slate-50">
-              
-              {/* Row 1: Unidad de Medida, Cantidad, Valor Unitario */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {/* Unidad */}
+            {/* Cuerpo */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-white">
+              {/* Fila 1: Unidad, Cantidad, Valor Unitario */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                    Unidad de Medida
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-1.5">
+                    Unidad de medida
                   </label>
                   <select
                     value={modalItemData.unidad}
                     onChange={(e) => setModalItemData({ ...modalItemData, unidad: e.target.value })}
-                    className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:border-[#2CB1C9] focus:outline-none font-bold text-slate-700 shadow-2xs"
+                    className="w-full h-10 px-3 text-sm font-medium bg-white border border-slate-300 rounded-lg focus:outline-none theme-outline text-slate-800"
                   >
                     <option value="Unidad">Unidad</option>
                     <option value="Millar">Millar</option>
@@ -4080,10 +4120,9 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   </select>
                 </div>
 
-                {/* Cantidad */}
                 <div>
-                  <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                    Cantidad *
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-1.5">
+                    Cantidad <span className="text-rose-500">*</span>
                   </label>
                   <input
                     type="number"
@@ -4091,14 +4130,13 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                     step="any"
                     value={modalItemData.cantidad}
                     onChange={(e) => setModalItemData({ ...modalItemData, cantidad: Number(e.target.value) })}
-                    className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:border-[#2CB1C9] focus:outline-none font-bold text-slate-800 font-sans shadow-2xs"
+                    className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none theme-outline font-bold text-slate-900 tabular-nums"
                   />
                 </div>
 
-                {/* Valor Unitario */}
                 <div>
-                  <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                    Valor / P. Unit. ({moneda})
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-1.5">
+                    Precio unitario ({moneda})
                   </label>
                   <div className="relative">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 select-none">
@@ -4110,29 +4148,25 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       min="0"
                       value={modalItemData.valorUnitario}
                       onChange={(e) => setModalItemData({ ...modalItemData, valorUnitario: Number(e.target.value) })}
-                      className="w-full text-xs pl-8 pr-2.5 py-2.5 bg-white border border-slate-300 rounded-lg focus:border-[#2CB1C9] focus:outline-none font-bold text-slate-800 font-sans shadow-2xs"
+                      className="w-full h-10 pl-8 pr-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none theme-outline font-bold text-slate-900 tabular-nums"
                     />
                   </div>
                 </div>
               </div>
 
-              {/* Row 2: Descripción (Spacious, Comfortable Textarea) */}
+              {/* Fila 2: Descripción */}
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-black uppercase text-slate-700 flex items-center gap-1.5">
-                    <span>Descripción del Producto o Servicio</span>
-                    <span className="text-rose-500 font-bold">*</span>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    Descripción del producto o servicio <span className="text-rose-500">*</span>
                   </label>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] text-slate-400 font-mono">
-                      {modalItemData.producto.length} caracteres
-                    </span>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                    <span className="tabular-nums">{modalItemData.producto.length} caracteres</span>
                     {modalItemData.producto.trim() && (
                       <button
                         type="button"
                         onClick={() => setModalItemData({ ...modalItemData, producto: "" })}
-                        className="text-[10px] text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-                        title="Limpiar descripción"
+                        className="text-rose-600 hover:text-rose-700 transition-colors cursor-pointer font-bold"
                       >
                         Limpiar
                       </button>
@@ -4140,29 +4174,30 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   </div>
                 </div>
                 <textarea
-                  rows={6}
+                  rows={5}
                   value={modalItemData.producto}
                   onChange={(e) => setModalItemData({ ...modalItemData, producto: e.target.value })}
-                  placeholder="Escribe la descripción completa del producto o servicio... Tienes amplio espacio para detallar materiales, acabados, medidas, especificaciones o requisitos sin cortes de línea."
-                  className="w-full text-xs sm:text-sm p-3.5 bg-white border border-slate-300 rounded-xl focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20 focus:outline-none transition-all placeholder:text-slate-400 font-sans font-medium leading-relaxed text-slate-850 resize-y shadow-2xs"
+                  placeholder="Detalla materiales, medidas, acabados, gramajes o especificaciones del servicio."
+                  className="w-full text-sm p-3 bg-white border border-slate-300 rounded-lg focus:outline-none theme-outline transition-colors placeholder:text-slate-400 leading-relaxed text-slate-800 resize-y"
                   autoFocus
                 />
-                <p className="text-[10px] text-slate-400">
-                  💡 Puedes redactar libremente en varios párrafos o líneas. Se mantendrá la lectura clara tanto en pantalla como en el PDF final.
+                <p className="text-[11px] text-slate-500">
+                  Puedes usar varias líneas o párrafos; se conservarán exactamente igual en el PDF final.
                 </p>
               </div>
 
-              {/* Row 3: Plantillas / Chips Rápidos para rellenar */}
-              <div className="bg-white border border-slate-200/90 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-black uppercase text-slate-600 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#2CB1C9]" />
-                    <span>Sugerencias / Plantillas Rápidas:</span>
+              {/* Fila 3: Plantillas rápidas */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-700">
+                    Plantillas rápidas
                   </span>
-                  <span className="text-[9.5px] text-slate-400">Clic para rellenar descripción</span>
+                  <span className="text-[11px] text-slate-400">
+                    Selecciona una opción para completar el campo
+                  </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {POPULAR_CHIPS.map(chip => (
+                  {POPULAR_CHIPS.map((chip) => (
                     <button
                       key={chip.label}
                       type="button"
@@ -4171,10 +4206,10 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                           ...modalItemData,
                           producto: chip.desc,
                           unidad: chip.unit,
-                          valorUnitario: chip.price || modalItemData.valorUnitario
+                          valorUnitario: chip.price || modalItemData.valorUnitario,
                         });
                       }}
-                      className="text-[10.5px] font-bold bg-slate-50 hover:bg-[#2CB1C9]/10 hover:text-[#0b6b7d] hover:border-[#2CB1C9]/50 text-slate-700 px-2.5 py-1 rounded-lg border border-slate-200 transition-all cursor-pointer shadow-2xs active:scale-95"
+                      className="h-7 px-2.5 text-xs font-semibold bg-white hover:bg-[#2CB1C9]/15 hover:border-[#2CB1C9] text-slate-700 hover:text-[#040D16] rounded-md border border-slate-200 transition-colors cursor-pointer"
                     >
                       {chip.label}
                     </button>
@@ -4182,227 +4217,261 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 </div>
               </div>
 
-              {/* Row 4: Resumen de Cálculo en tiempo real */}
-              <div className="bg-[#040D16] text-white rounded-xl p-3.5 flex items-center justify-between shadow-sm border border-slate-800">
-                <div className="text-[11px] text-slate-300">
-                  <span className="font-semibold uppercase tracking-wider text-[10px] text-slate-400">Subtotal del Ítem:</span>
-                  <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                    {modalItemData.cantidad || 0} {modalItemData.unidad} × {moneda} {(Number(modalItemData.valorUnitario) || 0).toFixed(2)}
-                  </div>
-                </div>
-                <div className="text-right">
-                  <span className="text-base sm:text-lg font-black text-[#2CB1C9] font-sans tracking-tight">
-                    {moneda} {((Number(modalItemData.cantidad) || 0) * (Number(modalItemData.valorUnitario) || 0)).toFixed(2)}
+              {/* Fila 4: Resumen de subtotal */}
+              <div className="bg-[#040D16] border border-slate-800 rounded-xl px-4 py-3.5 flex items-center justify-between gap-4 shadow-sm">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Subtotal del ítem
+                  </span>
+                  <span className="text-xs text-slate-300 tabular-nums">
+                    {modalItemData.cantidad || 0} {modalItemData.unidad} × {moneda}{" "}
+                    {(Number(modalItemData.valorUnitario) || 0).toFixed(2)}
                   </span>
                 </div>
+                <span className="text-xl font-black text-[#2CB1C9] tabular-nums tracking-tight">
+                  {moneda}{" "}
+                  {((Number(modalItemData.cantidad) || 0) * (Number(modalItemData.valorUnitario) || 0)).toFixed(2)}
+                </span>
               </div>
-
             </div>
 
-            {/* Modal Footer */}
-            <div className="p-3.5 sm:p-4 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+            {/* Pie */}
+            <footer className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setItemModalOpen(false)}
-                className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-900 transition-colors cursor-pointer rounded-lg hover:bg-slate-200"
+                className="h-9 px-4 text-xs font-bold text-slate-700 hover:bg-slate-200/70 bg-white border border-slate-300 rounded-lg transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={handleSaveItemModal}
-                className="bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black text-xs px-5 py-2.5 rounded-xl transition-all cursor-pointer flex items-center gap-2 shadow-md active:scale-95 uppercase tracking-wider"
+                className="h-9 px-4 bg-[#2CB1C9] hover:bg-[#259eb4] text-[#040D16] font-black uppercase tracking-wide text-xs rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 shadow-sm"
               >
-                <Check className="w-4 h-4 stroke-[3]" />
-                <span>{editingItemId ? "Aceptar / Guardar Cambios" : "Aceptar / Agregar Ítem"}</span>
+                <Check className="w-4 h-4 stroke-[2.5]" />
+                <span>{editingItemId ? "Guardar cambios" : "Agregar ítem"}</span>
               </button>
-            </div>
-
+            </footer>
           </div>
         </div>
       )}
 
       {/* MODAL RESOLUCIÓN DE CONFLICTOS MULTI-DISPOSITIVO */}
       {conflictModal.open && conflictModal.localQuote && conflictModal.remoteQuote && (
-        <div className="no-print print:hidden fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] p-4 animate-fade-in font-sans">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden border border-slate-200">
-            <div className="p-4 sm:p-5 bg-amber-950 text-white flex items-center justify-between border-b border-amber-800">
-              <div className="flex items-center gap-2.5">
-                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
-                <div>
-                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider">
-                    Conflicto Detectado: {conflictModal.localQuote.id}
+        <div
+          className="no-print print:hidden fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-3 sm:p-4 font-sans"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="conflict-modal-title"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden border border-amber-300 flex flex-col">
+            <header className="px-5 py-4 bg-amber-950 text-white flex items-center justify-between gap-3 border-b-2 border-amber-500/40">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-9 w-9 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 id="conflict-modal-title" className="text-sm sm:text-base font-extrabold uppercase tracking-wide text-white">
+                    Conflicto de versión · <span className="font-mono text-amber-300">{conflictModal.localQuote.id}</span>
                   </h3>
-                  <p className="text-[11px] text-amber-200 mt-0.5">
-                    Esta cotización fue modificada desde otro dispositivo en Google Drive. Elige cómo resolver sin perder datos.
+                  <p className="text-xs text-amber-200/80 mt-0.5">
+                    Esta cotización fue modificada en otro dispositivo. Elige cómo resolver sin perder información.
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setConflictModal({ open: false, localQuote: null, remoteQuote: null })}
-                className="text-amber-300 hover:text-white p-1 cursor-pointer"
+                aria-label="Cerrar"
+                className="h-8 w-8 rounded-lg text-amber-200 hover:text-white hover:bg-amber-900 inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
-            </div>
+            </header>
 
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 text-xs">
-              <div className="bg-white rounded-xl p-3.5 border border-cyan-200 space-y-1.5">
-                <span className="text-[10px] font-black uppercase text-cyan-700">Tu versión local</span>
-                <p className="font-bold text-slate-800">{conflictModal.localQuote.cliente?.nombre || "(Sin cliente)"}</p>
-                <p className="text-[11px] text-slate-600">
-                  {conflictModal.localQuote.items?.length || 0} ítem(s) • {conflictModal.localQuote.moneda || "S/"} {(conflictModal.localQuote.total || 0).toFixed(2)}
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white text-xs">
+              <div className="bg-cyan-50/50 rounded-xl p-3.5 border border-cyan-200 space-y-1.5">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-cyan-600 text-white text-[10px] font-extrabold uppercase tracking-wider">
+                  Versión local
+                </span>
+                <p className="font-bold text-slate-900 text-sm">
+                  {conflictModal.localQuote.cliente?.nombre || "(Sin cliente)"}
                 </p>
-                <p className="text-[10px] text-slate-400 font-mono">
-                  Modif.: {conflictModal.localQuote.updatedAt ? new Date(conflictModal.localQuote.updatedAt).toLocaleString() : "—"}
+                <p className="text-xs text-slate-600 tabular-nums font-semibold">
+                  {conflictModal.localQuote.items?.length || 0} ítem(s) · {conflictModal.localQuote.moneda || "S/"}{" "}
+                  {(conflictModal.localQuote.total || 0).toFixed(2)}
+                </p>
+                <p className="text-[11px] text-slate-500 tabular-nums">
+                  Modificada:{" "}
+                  {conflictModal.localQuote.updatedAt
+                    ? new Date(conflictModal.localQuote.updatedAt).toLocaleString("es-PE")
+                    : "—"}
                 </p>
               </div>
 
-              <div className="bg-white rounded-xl p-3.5 border border-emerald-200 space-y-1.5">
-                <span className="text-[10px] font-black uppercase text-emerald-700">Versión en Google Drive</span>
-                <p className="font-bold text-slate-800">{conflictModal.remoteQuote.cliente?.nombre || "(Sin cliente)"}</p>
-                <p className="text-[11px] text-slate-600">
-                  {conflictModal.remoteQuote.items?.length || 0} ítem(s) • {conflictModal.remoteQuote.moneda || "S/"} {(conflictModal.remoteQuote.total || 0).toFixed(2)}
+              <div className="bg-emerald-50/50 rounded-xl p-3.5 border border-emerald-200 space-y-1.5">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold uppercase tracking-wider">
+                  Versión en Google Drive
+                </span>
+                <p className="font-bold text-slate-900 text-sm">
+                  {conflictModal.remoteQuote.cliente?.nombre || "(Sin cliente)"}
                 </p>
-                <p className="text-[10px] text-slate-400 font-mono">
-                  Modif.: {conflictModal.remoteQuote.updatedAt ? new Date(conflictModal.remoteQuote.updatedAt).toLocaleString() : "—"}
+                <p className="text-xs text-slate-600 tabular-nums font-semibold">
+                  {conflictModal.remoteQuote.items?.length || 0} ítem(s) · {conflictModal.remoteQuote.moneda || "S/"}{" "}
+                  {(conflictModal.remoteQuote.total || 0).toFixed(2)}
+                </p>
+                <p className="text-[11px] text-slate-500 tabular-nums">
+                  Modificada:{" "}
+                  {conflictModal.remoteQuote.updatedAt
+                    ? new Date(conflictModal.remoteQuote.updatedAt).toLocaleString("es-PE")
+                    : "—"}
                 </p>
               </div>
             </div>
 
-            <div className="p-4 bg-white border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+            <footer className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={handleResolveConflictUseRemote}
-                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+                className="h-9 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs cursor-pointer transition-colors shadow-xs"
               >
                 Conservar versión de Drive
               </button>
               <button
                 type="button"
                 onClick={handleResolveConflictSaveAsNew}
-                className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+                className="h-9 px-3.5 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-lg text-xs cursor-pointer transition-colors shadow-xs"
               >
-                Guardar local con nuevo número
+                Guardar local como nueva
               </button>
               <button
                 type="button"
                 onClick={handleResolveConflictKeepLocal}
-                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+                className="h-9 px-3.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs cursor-pointer transition-colors shadow-xs"
               >
                 Sobrescribir en Drive
               </button>
-            </div>
+            </footer>
           </div>
         </div>
       )}
 
       {/* MODAL ASISTENTE DE MIGRACIÓN SEGURA A GOOGLE DRIVE + SHEETS */}
       {migrationModalOpen && (
-        <div className="no-print print:hidden fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] p-4 animate-fade-in font-sans">
+        <div
+          className="no-print print:hidden fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-2 sm:p-4 font-sans"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="migration-modal-title"
+        >
           <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200">
-            <div className="p-4 sm:p-5 bg-[#040D16] text-white flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2.5">
-                <Database className="w-5 h-5 text-[#2CB1C9]" />
-                <div>
-                  <h3 className="text-xs sm:text-sm font-black uppercase tracking-wider">
-                    Migración Segura a Google Drive + Sheets
+            <header className="px-5 py-4 bg-[#040D16] text-white flex items-center justify-between gap-3 shrink-0 border-b-2 border-[#2CB1C9]/40">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-9 w-9 rounded-xl bg-[#2CB1C9]/15 border border-[#2CB1C9]/30 text-[#2CB1C9] flex items-center justify-center shrink-0">
+                  <Cloud className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 id="migration-modal-title" className="text-sm sm:text-base font-extrabold uppercase tracking-wide text-white">
+                    Migración segura a Google Drive y Sheets
                   </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Detecta todas tus fuentes, respalda antes de migrar y mantiene intacto el origen anterior.
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Detecta tus registros locales, crea un respaldo previo y conserva intacto el origen anterior.
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setMigrationModalOpen(false)}
-                className="text-slate-400 hover:text-white p-1 cursor-pointer"
+                aria-label="Cerrar migración"
+                className="h-8 w-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
-            </div>
+            </header>
 
-            <div className="flex-1 overflow-y-auto p-5 bg-slate-50 space-y-4 text-xs">
+            <div className="flex-1 overflow-y-auto p-5 bg-white space-y-5 text-xs">
               {migrationStep === "scanning" && (
                 <div className="flex flex-col items-center justify-center py-12 gap-3 text-slate-500">
-                  <Loader2 className="w-8 h-8 text-[#2CB1C9] animate-spin" />
-                  <p className="font-bold uppercase tracking-wider">Analizando LocalStorage, Firestore, Servidor y Drive...</p>
+                  <Loader2 className="w-7 h-7 text-[#2CB1C9] animate-spin" />
+                  <p className="text-sm font-bold text-slate-700">
+                    Analizando almacenamiento local, Firestore, servidor y Google Drive...
+                  </p>
                 </div>
               )}
 
               {migrationAnalysis && (migrationStep === "analyzed" || migrationStep === "migrating") && (
                 <>
-                  {/* Source counts — Quotations */}
-                  <div className="space-y-1.5">
-                    <h4 className="font-bold uppercase text-[10.5px] tracking-wider text-slate-500">
+                  {/* Conteo — Cotizaciones */}
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-700">
                       Cotizaciones detectadas por origen
                     </h4>
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Local</span>
-                        <span className="text-lg font-black text-slate-800 tabular-nums">{migrationAnalysis.counts.local}</span>
+                      <div className="bg-amber-50 p-3 rounded-xl border border-amber-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 block">Local</span>
+                        <span className="text-lg font-black text-amber-900 tabular-nums">{migrationAnalysis.counts.local}</span>
                       </div>
-                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Firestore</span>
-                        <span className="text-lg font-black text-cyan-700 tabular-nums">{migrationAnalysis.counts.firestore}</span>
+                      <div className="bg-indigo-50 p-3 rounded-xl border border-indigo-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">Firestore</span>
+                        <span className="text-lg font-black text-indigo-900 tabular-nums">{migrationAnalysis.counts.firestore}</span>
                       </div>
-                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Servidor</span>
-                        <span className="text-lg font-black text-slate-700 tabular-nums">{migrationAnalysis.counts.server}</span>
+                      <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Servidor</span>
+                        <span className="text-lg font-black text-slate-800 tabular-nums">{migrationAnalysis.counts.server}</span>
                       </div>
-                      <div className="bg-white p-3 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Ya en Drive</span>
-                        <span className="text-lg font-black text-emerald-600 tabular-nums">{migrationAnalysis.counts.drive}</span>
+                      <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block">En Drive</span>
+                        <span className="text-lg font-black text-emerald-800 tabular-nums">{migrationAnalysis.counts.drive}</span>
                       </div>
-                      <div className="bg-[#040D16] text-white p-3 rounded-lg border border-slate-800 text-center">
-                        <span className="text-[10px] font-bold uppercase text-cyan-300 block">Únicas</span>
-                        <span className="text-lg font-black text-white tabular-nums">{migrationAnalysis.expectedFinalQuotes.length}</span>
+                      <div className="bg-[#040D16] text-white p-3 rounded-xl border border-[#2CB1C9]/40 text-center col-span-2 sm:col-span-1">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 block">Únicas</span>
+                        <span className="text-lg font-black text-[#2CB1C9] tabular-nums">{migrationAnalysis.expectedFinalQuotes.length}</span>
                       </div>
                     </div>
                   </div>
 
-                  {/* Source counts — Client Directory */}
-                  <div className="space-y-1.5">
-                    <h4 className="font-bold uppercase text-[10.5px] tracking-wider text-slate-500">
-                      Directorio de clientes detectado (one_estudio_contactos)
+                  {/* Conteo — Directorio */}
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-700">
+                      Directorio de clientes detectado
                     </h4>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Local</span>
-                        <span className="text-base font-black text-slate-800 tabular-nums">{migrationAnalysis.clientCounts.local}</span>
+                      <div className="bg-amber-50 p-2.5 rounded-xl border border-amber-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 block">Local</span>
+                        <span className="text-base font-black text-amber-900 tabular-nums">{migrationAnalysis.clientCounts.local}</span>
                       </div>
-                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Firestore</span>
-                        <span className="text-base font-black text-cyan-700 tabular-nums">{migrationAnalysis.clientCounts.firestore}</span>
+                      <div className="bg-indigo-50 p-2.5 rounded-xl border border-indigo-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">Firestore</span>
+                        <span className="text-base font-black text-indigo-900 tabular-nums">{migrationAnalysis.clientCounts.firestore}</span>
                       </div>
-                      <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">
-                        <span className="text-[10px] font-bold uppercase text-slate-400 block">Ya en Drive</span>
-                        <span className="text-base font-black text-emerald-600 tabular-nums">{migrationAnalysis.clientCounts.drive}</span>
+                      <div className="bg-emerald-50 p-2.5 rounded-xl border border-emerald-200 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block">En Drive</span>
+                        <span className="text-base font-black text-emerald-800 tabular-nums">{migrationAnalysis.clientCounts.drive}</span>
                       </div>
-                      <div className="bg-[#040D16] text-white p-2.5 rounded-lg border border-slate-800 text-center">
-                        <span className="text-[10px] font-bold uppercase text-cyan-300 block">Únicos</span>
-                        <span className="text-base font-black text-white tabular-nums">{migrationAnalysis.expectedFinalClients.length}</span>
+                      <div className="bg-[#040D16] text-white p-2.5 rounded-xl border border-[#2CB1C9]/40 text-center">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 block">Únicos</span>
+                        <span className="text-base font-black text-[#2CB1C9] tabular-nums">{migrationAnalysis.expectedFinalClients.length}</span>
                       </div>
                     </div>
                   </div>
 
-                  {/* Duplicates & differences report */}
-                  <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
-                    <h4 className="font-black uppercase text-[11px] text-slate-700">
-                      Auditoría de Duplicados y Protección de Datos Locales
+                  {/* Auditoría de duplicados */}
+                  <div className="bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-2">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800">
+                      Auditoría de duplicados y protección local
                     </h4>
-                    <p className="text-slate-600">
-                      Cotizaciones duplicadas: <strong>{migrationAnalysis.duplicateIds.length}</strong> · Diferencias de contenido: <strong>{migrationAnalysis.differences.length}</strong> · Cotizaciones por subir: <strong>{migrationAnalysis.toImportToDrive.length}</strong> · Clientes por incorporar: <strong>{migrationAnalysis.clientsToImportCount}</strong>.
+                    <p className="text-slate-600 tabular-nums leading-relaxed">
+                      Duplicadas: <strong className="text-slate-900">{migrationAnalysis.duplicateIds.length}</strong> · Diferencias: <strong className="text-slate-900">{migrationAnalysis.differences.length}</strong> · Cotizaciones por subir: <strong className="text-[#0c6879]">{migrationAnalysis.toImportToDrive.length}</strong> · Clientes por incorporar: <strong className="text-[#0c6879]">{migrationAnalysis.clientsToImportCount}</strong>.
                     </p>
-                    <p className="text-[11px] text-slate-500">
-                      Regla de protección: se crea automáticamente una copia de seguridad interna verificable de <code className="font-mono">one_hist_checkpoint1</code> y <code className="font-mono">one_estudio_contactos</code> antes de migrar. Nunca se sobrescriben registros más recientes ni se eliminan orígenes anteriores.
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      Antes de subir se genera una copia de seguridad interna verificable de <code className="font-mono text-slate-700">one_hist_checkpoint1</code> y <code className="font-mono text-slate-700">one_estudio_contactos</code>. No se borran ni sobrescriben registros más recientes.
                     </p>
                     {migrationAnalysis.differences.length > 0 && (
-                      <div className="max-h-36 overflow-y-auto mt-2 divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                      <div className="max-h-36 overflow-y-auto mt-2 divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white">
                         {migrationAnalysis.differences.map((diff) => (
-                          <div key={diff.id} className="p-2 text-[11px] flex flex-wrap items-center justify-between gap-2 bg-amber-50/40">
-                            <span className="font-mono font-bold text-slate-800">{diff.id}</span>
+                          <div key={diff.id} className="px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono font-bold text-[#0c6879]">{diff.id}</span>
                             <span className="text-slate-600">{diff.summary}</span>
                             <span className="font-bold text-emerald-700">Ganadora: {diff.winnerSource}</span>
                           </div>
@@ -4411,38 +4480,40 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                     )}
                   </div>
 
-                  {/* Step 1: Backup */}
+                  {/* Paso 1: Respaldo previo */}
                   <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h4 className="font-black text-slate-800">Paso 1: Respaldo completo previo</h4>
-                      <p className="text-[11px] text-slate-500">
-                        Descarga todas las cotizaciones crudas, directorio de clientes, papelera y eliminaciones en JSON antes de importar.
+                    <div className="min-w-0 flex-1">
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-900">
+                        Paso 1: Respaldo completo previo
+                      </h4>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Descarga tus cotizaciones, clientes y papelera en formato JSON antes de iniciar la importación.
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={handleDownloadPreMigrationBackup}
-                      className={`px-3.5 py-2 rounded-lg font-bold text-xs cursor-pointer flex items-center gap-1.5 ${
+                      className={`h-9 px-3.5 rounded-lg font-bold text-xs cursor-pointer inline-flex items-center gap-1.5 transition-colors shrink-0 ${
                         migrationBackupDownloaded
-                          ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
-                          : "bg-slate-800 hover:bg-slate-900 text-white"
+                          ? "bg-emerald-600 text-white border border-emerald-600 shadow-xs"
+                          : "bg-[#040D16] hover:bg-black text-[#2CB1C9] border border-[#2CB1C9]"
                       }`}
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>{migrationBackupDownloaded ? "Respaldo descargado ✓" : "Descargar Respaldo JSON"}</span>
+                      <span>{migrationBackupDownloaded ? "Respaldo descargado" : "Descargar respaldo JSON"}</span>
                     </button>
                   </div>
 
-                  {/* Progress indicator when migrating */}
+                  {/* Progreso durante la migración */}
                   {migrationStep === "migrating" && (
                     <div className="bg-cyan-50 border border-cyan-200 rounded-xl p-4 flex items-center gap-3">
-                      <Loader2 className="w-5 h-5 text-cyan-700 animate-spin shrink-0" />
+                      <Loader2 className="w-5 h-5 text-[#2CB1C9] animate-spin shrink-0" />
                       <div>
-                        <p className="font-bold text-cyan-900">
+                        <p className="font-bold text-slate-900">
                           Importando cotizaciones y clientes a Google Drive y reconstruyendo Sheets...
                         </p>
                         {migrationProgress && (
-                          <p className="text-[11px] text-cyan-700 font-mono">
+                          <p className="text-[11px] text-cyan-800 font-mono tabular-nums mt-0.5">
                             {migrationProgress.current} de {migrationProgress.total} ({migrationProgress.quoteId})
                           </p>
                         )}
@@ -4453,35 +4524,37 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
               )}
 
               {migrationStep === "done" && migrationResult && (
-                <div className="space-y-3">
+                <div className="space-y-4">
                   <div
                     className={`rounded-xl p-4 border ${
                       migrationResult.validated && migrationResult.clientsValidated
-                        ? "bg-emerald-50 border-emerald-300 text-emerald-900"
-                        : "bg-rose-50 border-rose-300 text-rose-900"
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-950"
+                        : "bg-rose-50 border-rose-200 text-rose-950"
                     }`}
                   >
-                    <h4 className="font-black text-sm flex items-center gap-2">
+                    <h4 className="font-extrabold text-sm flex items-center gap-2">
                       {migrationResult.validated && migrationResult.clientsValidated ? (
-                        <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                       ) : (
-                        <AlertTriangle className="w-5 h-5 text-rose-600" />
+                        <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
                       )}
                       <span>
                         {migrationResult.validated && migrationResult.clientsValidated
-                          ? "Migración Validada Correctamente"
-                          : "Migración con Observaciones — Requiere Revisión"}
+                          ? "Migración validada correctamente"
+                          : "Migración con observaciones — requiere revisión"}
                       </span>
                     </h4>
-                    <p className="text-xs mt-1 tabular-nums">
+                    <p className="text-xs mt-2 tabular-nums">
                       Cotizaciones confirmadas en Drive: <strong>{migrationResult.actualDriveCount} / {migrationResult.expectedCount}</strong> · Subidas: <strong>{migrationResult.importedCount}</strong> · Filas en Sheets: <strong>{migrationResult.sheetsRowCount}</strong>.
                     </p>
                     <p className="text-xs mt-1 tabular-nums">
                       Clientes confirmados en Drive: <strong>{migrationResult.actualDriveClientsCount} / {migrationResult.expectedClientsCount}</strong> · Incorporados: <strong>{migrationResult.importedClientsCount}</strong>.
                     </p>
-                    <p className="text-[11px] mt-1.5 opacity-80">
-                      Copia de seguridad local verificada ({new Date(migrationResult.safetySnapshotCreatedAt).toLocaleString("es-PE")}). Tus registros anteriores permanecen intactos.
-                    </p>
+                    {migrationResult.safetySnapshotCreatedAt && (
+                      <p className="text-[11px] mt-1.5 opacity-80 tabular-nums">
+                        Copia de seguridad local verificada ({new Date(migrationResult.safetySnapshotCreatedAt).toLocaleString("es-PE")}). Tus registros anteriores permanecen intactos.
+                      </p>
+                    )}
                     {migrationResult.missingIds.length > 0 && (
                       <p className="text-[11px] font-mono mt-2 text-rose-700">
                         Cotizaciones faltantes en Drive: {migrationResult.missingIds.join(", ")}
@@ -4493,7 +4566,7 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                       </p>
                     )}
                     {migrationResult.sheetsWarning && (
-                      <p className="text-[11px] mt-2 text-amber-800 font-semibold">
+                      <p className="text-[11px] mt-2 text-amber-800 font-bold">
                         Aviso de Sheets: {migrationResult.sheetsWarning}
                       </p>
                     )}
@@ -4505,9 +4578,9 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                         href={migrationResult.meta.driveFolderUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-3 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5"
+                        className="h-9 px-3.5 bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 rounded-lg font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
                       >
-                        <FolderOpen className="w-3.5 h-3.5" />
+                        <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
                         <span>Abrir carpeta en Google Drive</span>
                       </a>
                     )}
@@ -4516,9 +4589,9 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                         href={migrationResult.meta.spreadsheetUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5"
+                        className="h-9 px-3.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
                       >
-                        <Table2 className="w-3.5 h-3.5" />
+                        <Table2 className="w-3.5 h-3.5 text-emerald-600" />
                         <span>Abrir índice en Google Sheets</span>
                       </a>
                     )}
@@ -4527,11 +4600,11 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
               )}
             </div>
 
-            <div className="p-4 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <footer className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setMigrationModalOpen(false)}
-                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-lg text-xs cursor-pointer"
+                className="h-9 px-4 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold rounded-lg text-xs cursor-pointer transition-colors"
               >
                 Cerrar
               </button>
@@ -4540,40 +4613,51 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                 <button
                   type="button"
                   onClick={handleRunMigration}
-                  className="px-5 py-2 bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 font-black rounded-lg text-xs cursor-pointer uppercase tracking-wider flex items-center gap-1.5"
+                  className="h-9 px-4 bg-[#2CB1C9] hover:bg-[#259eb4] text-[#040D16] font-black uppercase tracking-wide rounded-lg text-xs cursor-pointer inline-flex items-center gap-1.5 transition-colors shadow-sm"
                 >
                   <Cloud className="w-4 h-4" />
-                  <span>Importar {migrationAnalysis.expectedFinalQuotes.length} cotización(es) a Drive + Sheets</span>
+                  <span>Importar {migrationAnalysis.expectedFinalQuotes.length} cotización(es) a Drive</span>
                 </button>
               )}
-            </div>
+            </footer>
           </div>
         </div>
       )}
 
-      {/* CUSTOM CONFIRMATION DIALOG (Protects against iframe sandbox blocking of confirm()) */}
+      {/* DIÁLOGO DE CONFIRMACIÓN UNIFICADO */}
       {confirmModal.open && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4 transition-all animate-fade-in font-sans">
-          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full flex flex-col overflow-hidden border border-slate-200 p-5 space-y-4">
-            <div className="flex items-start gap-4">
-              <div className={`p-2.5 rounded-full shrink-0 ${confirmModal.isDanger ? 'bg-rose-50 text-rose-600' : 'bg-cyan-50 text-[#2CB1C9]'}`}>
-                <AlertCircle className="w-5.5 h-5.5" />
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4 font-sans"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="confirm-modal-title"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full overflow-hidden border border-slate-200">
+            <div className="p-5 flex items-start gap-3.5">
+              <div
+                className={`h-10 w-10 rounded-full shrink-0 inline-flex items-center justify-center ${
+                  confirmModal.isDanger
+                    ? "bg-rose-100 text-rose-600 border border-rose-200"
+                    : "bg-cyan-100 text-[#0c6879] border border-cyan-200"
+                }`}
+              >
+                <AlertCircle className="w-5 h-5" />
               </div>
-              <div className="space-y-1.5 flex-1">
-                <h3 className="text-sm font-black text-slate-850 leading-snug uppercase tracking-wide">
+              <div className="space-y-1 flex-1 min-w-0">
+                <h3 id="confirm-modal-title" className="text-sm font-extrabold text-slate-900 leading-snug">
                   {confirmModal.title}
                 </h3>
-                <p className="text-xs text-slate-500 leading-relaxed font-semibold">
+                <p className="text-xs text-slate-600 leading-relaxed">
                   {confirmModal.description}
                 </p>
               </div>
             </div>
-            
-            <div className="flex items-center justify-end gap-2.5 pt-1.5 select-none text-xs">
+
+            <footer className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmModal(prev => ({ ...prev, open: false }))}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-800 font-extrabold rounded-md transition-all cursor-pointer text-xs uppercase"
+                onClick={() => setConfirmModal((prev) => ({ ...prev, open: false }))}
+                className="h-9 px-3.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold rounded-lg transition-colors cursor-pointer text-xs"
               >
                 {confirmModal.cancelText}
               </button>
@@ -4585,18 +4669,18 @@ Para mantenerte los precios de materiales y los tiempos de entrega pactados, con
                   } catch (err) {
                     console.error("Error al ejecutar acción confirmada:", err);
                   } finally {
-                    setConfirmModal(prev => ({ ...prev, open: false }));
+                    setConfirmModal((prev) => ({ ...prev, open: false }));
                   }
                 }}
-                className={`px-4.5 py-2 text-white font-extrabold rounded-md transition-all cursor-pointer text-xs uppercase ${
-                  confirmModal.isDanger 
-                    ? 'bg-rose-600 hover:bg-rose-700 active:bg-rose-850 shadow-sm' 
-                    : 'bg-[#2CB1C9] hover:bg-[#2CB1C9]/90 active:bg-cyan-750 shadow-sm'
+                className={`h-9 px-4 font-extrabold uppercase tracking-wide rounded-lg transition-colors cursor-pointer text-xs shadow-xs ${
+                  confirmModal.isDanger
+                    ? "bg-rose-600 hover:bg-rose-700 text-white"
+                    : "bg-[#2CB1C9] hover:bg-[#259eb4] text-[#040D16]"
                 }`}
               >
                 {confirmModal.confirmText}
               </button>
-            </div>
+            </footer>
           </div>
         </div>
       )}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Search,
   X,
@@ -8,7 +8,7 @@ import {
   Check,
   Users,
   FilterX,
-  UserPlus,
+  Edit2,
 } from "lucide-react";
 import { ClientData } from "../types";
 import { filterClients } from "../searchUtils";
@@ -59,6 +59,15 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
     () => filterClients(clients, query),
     [clients, query]
   );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -113,52 +122,61 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-2 sm:p-4"
+      className="no-print print:hidden fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4 font-sans"
       role="dialog"
       aria-modal="true"
       aria-labelledby="directory-modal-title"
     >
-      <div className="bg-white w-full max-w-4xl h-[90vh] sm:h-[85vh] rounded-lg border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
-        {/* Header */}
-        <header className="bg-[#040D16] text-white px-4 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <div className="flex items-baseline gap-2.5 flex-wrap">
-              <h2
-                id="directory-modal-title"
-                className="text-base sm:text-lg font-bold tracking-tight text-white"
-              >
-                Directorio de Clientes
-              </h2>
-              <span className="text-xs font-medium text-slate-400 tabular-nums">
-                {clients.length} {clients.length === 1 ? "cliente" : "clientes"}
-              </span>
+      <div className="bg-white w-full max-w-4xl h-[90vh] sm:h-[85vh] rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+        {/* Encabezado original oscuro con ícono cian y pill contador */}
+        <header className="bg-[#040D16] text-white px-4 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0 border-b border-slate-800">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2 bg-[#2CB1C9]/20 text-[#2CB1C9] rounded-xl border border-[#2CB1C9]/30 shrink-0">
+              <Users className="w-5 h-5" />
             </div>
-            <p className="text-xs text-slate-400 mt-0.5 hidden sm:block">
-              Selecciona, registra o actualiza los datos comerciales de tus clientes.
-            </p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2
+                  id="directory-modal-title"
+                  className="text-xs sm:text-sm font-black uppercase tracking-wider text-white"
+                >
+                  Directorio de Clientes
+                </h2>
+                <span className="text-[10px] font-black bg-[#2CB1C9] text-[#040D16] px-2 py-0.5 rounded-full tabular-nums">
+                  {clients.length} {clients.length === 1 ? "cliente" : "clientes"}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5 hidden sm:block">
+                Elige un cliente para cargar automáticamente su Razón Social, RUC, contacto y teléfono.
+              </p>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={formOpen && !editingOriginal ? closeForm : openAddForm}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-[#2CB1C9] hover:bg-[#239bb0] text-[#040D16] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-black rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-sm active:scale-95"
             >
-              <Plus size={14} />
-              <span>Nuevo cliente</span>
+              <Plus size={14} className="stroke-[3]" />
+              <span>{formOpen && !editingOriginal ? "Cerrar formulario" : "Nuevo Cliente"}</span>
             </button>
 
             <button
               type="button"
               onClick={onOpenTrash}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Abrir Papelera de Clientes"
+              className={`h-8 inline-flex items-center gap-1.5 px-3 text-xs font-bold rounded-lg border transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                trashedClientsCount > 0
+                  ? "border-rose-500/40 bg-rose-950/50 hover:bg-rose-900/60 text-rose-200"
+                  : "border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300"
+              }`}
+              title="Abrir Papelera de clientes"
             >
-              <Trash2 size={13} className="text-slate-400" />
+              <Trash2 size={13} className={trashedClientsCount > 0 ? "text-rose-400" : "text-slate-400"} />
               <span className="hidden sm:inline">Papelera</span>
               {trashedClientsCount > 0 && (
-                <span className="text-[11px] font-semibold text-[#2CB1C9] tabular-nums">
-                  ({trashedClientsCount})
+                <span className="bg-rose-500 text-white text-[10px] font-black px-1.5 py-0.2 rounded-full tabular-nums">
+                  {trashedClientsCount}
                 </span>
               )}
             </button>
@@ -167,76 +185,43 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Cerrar directorio de clientes"
-              className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              className="h-8 w-8 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 inline-flex items-center justify-center transition-colors cursor-pointer"
             >
               <X size={18} />
             </button>
           </div>
         </header>
 
-        {/* Search Toolbar */}
-        <div className="bg-slate-50/70 border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
-          <div className="relative flex-1">
-            <Search
-              size={15}
-              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
-            />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Buscar por razón social, RUC, contacto o teléfono..."
-              aria-label="Buscar cliente en el directorio"
-              className="w-full pl-9 pr-9 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20 transition-colors"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                aria-label="Limpiar búsqueda de clientes"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between sm:justify-end gap-3 text-xs text-slate-600 shrink-0">
-            <span className="font-medium tabular-nums">
-              {query.trim()
-                ? `${filteredClients.length} de ${clients.length}`
-                : `${clients.length} ${clients.length === 1 ? "registro" : "registros"}`}
-            </span>
-            {query.trim() && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                className="inline-flex items-center gap-1 font-medium text-[#1b8ea3] hover:text-[#040D16] whitespace-nowrap cursor-pointer"
-              >
-                <FilterX size={13} />
-                Limpiar
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Add / Edit Client Form Drawer */}
+        {/* Formulario oscuro original para agregar / editar cliente */}
         {formOpen && (
           <form
             onSubmit={handleSubmit}
-            className="bg-slate-50 border-b border-slate-200 px-4 sm:px-6 py-4 shrink-0"
+            className={`px-4 sm:px-6 py-4 bg-slate-900 text-white border-b-2 shrink-0 space-y-3 ${
+              editingOriginal ? "border-amber-500/70" : "border-[#2CB1C9]/60"
+            }`}
           >
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <UserPlus size={15} className="text-[#1b8ea3]" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                  {editingOriginal ? "Editar cliente" : "Registrar nuevo cliente"}
-                </h3>
-              </div>
+            <div className="flex items-center justify-between">
+              <h3
+                className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${
+                  editingOriginal ? "text-amber-400" : "text-[#2CB1C9]"
+                }`}
+              >
+                {editingOriginal ? (
+                  <>
+                    <Edit2 size={14} />
+                    <span>Editar Cliente del Directorio</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus size={14} className="stroke-[3]" />
+                    <span>Registrar Nuevo Cliente en Directorio</span>
+                  </>
+                )}
+              </h3>
               <button
                 type="button"
                 onClick={closeForm}
-                className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                className="text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
               >
                 Cancelar
               </button>
@@ -244,7 +229,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
                   Razón social o nombre comercial *
                 </label>
                 <input
@@ -255,12 +240,12 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                     setFormData((prev) => ({ ...prev, nombre: e.target.value }))
                   }
                   placeholder="Ej. Constructora Andina S.A.C."
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20"
+                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-[#2CB1C9]"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
                   RUC / DNI
                 </label>
                 <input
@@ -270,12 +255,12 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                     setFormData((prev) => ({ ...prev, ruc: e.target.value }))
                   }
                   placeholder="Ej. 20601234567"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 tabular-nums focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20"
+                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 font-mono tabular-nums focus:outline-none focus:border-[#2CB1C9]"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
                   Persona de contacto
                 </label>
                 <input
@@ -285,12 +270,12 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                     setFormData((prev) => ({ ...prev, contacto: e.target.value }))
                   }
                   placeholder="Ej. María Fernández"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20"
+                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-[#2CB1C9]"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1">
                   Teléfono / WhatsApp
                 </label>
                 <input
@@ -300,50 +285,100 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                     setFormData((prev) => ({ ...prev, telefono: e.target.value }))
                   }
                   placeholder="Ej. 987 654 321"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 tabular-nums focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/20"
+                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 tabular-nums focus:outline-none focus:border-[#2CB1C9]"
                 />
               </div>
             </div>
 
             {formError && (
-              <p className="text-xs font-medium text-red-600 mt-2">{formError}</p>
+              <p className="text-xs font-bold text-rose-400">{formError}</p>
             )}
 
-            <div className="mt-3.5 flex items-center justify-end gap-2">
+            <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={closeForm}
-                className="px-3.5 py-1.5 text-xs font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition-colors cursor-pointer"
+                className="h-8 px-3.5 text-xs font-bold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded bg-[#040D16] hover:bg-slate-800 text-white transition-colors cursor-pointer"
+                className={`h-8 inline-flex items-center gap-1.5 px-4 text-xs font-black uppercase rounded-lg transition-all cursor-pointer shadow-sm ${
+                  editingOriginal
+                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                    : "bg-emerald-600 hover:bg-emerald-500 text-white"
+                }`}
               >
-                <Check size={14} className="text-[#2CB1C9]" />
-                {editingOriginal ? "Guardar cambios" : "Guardar cliente"}
+                <Check size={14} className="stroke-[3]" />
+                {editingOriginal ? "Guardar Cambios" : "Guardar Cliente"}
               </button>
             </div>
           </form>
         )}
 
-        {/* Desktop Column Headers */}
+        {/* Buscador */}
+        <div className="bg-slate-100/80 border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
+          <div className="relative flex-1">
+            <Search
+              size={15}
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#2CB1C9] pointer-events-none"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Buscar por razón social, RUC, contacto o teléfono..."
+              aria-label="Buscar cliente en el directorio"
+              className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 font-medium focus:outline-none focus:border-[#2CB1C9] focus:ring-2 focus:ring-[#2CB1C9]/25 transition-all shadow-2xs"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label="Limpiar búsqueda de clientes"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between sm:justify-end gap-3 text-xs text-slate-600 shrink-0">
+            <span className="font-bold tabular-nums">
+              {query.trim()
+                ? `${filteredClients.length} de ${clients.length}`
+                : `${clients.length} ${clients.length === 1 ? "registro" : "registros"}`}
+            </span>
+            {query.trim() && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                className="inline-flex items-center gap-1 font-extrabold text-[#2CB1C9] hover:text-[#040D16] whitespace-nowrap cursor-pointer"
+              >
+                <FilterX size={13} />
+                Limpiar
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Cabeceras de columnas */}
         {filteredClients.length > 0 && (
-          <div className="hidden md:grid md:grid-cols-[minmax(0,1.2fr)_140px_minmax(0,1fr)_190px] gap-4 px-6 py-2 bg-white border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500 shrink-0">
+          <div className="hidden md:grid md:grid-cols-[minmax(0,1.2fr)_140px_minmax(0,1fr)_205px] gap-4 px-6 py-2.5 bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500 shrink-0">
             <div>Razón social</div>
             <div>RUC / DNI</div>
-            <div>Contacto / Teléfono</div>
+            <div>Contacto y teléfono</div>
             <div className="text-right">Acciones</div>
           </div>
         )}
 
-        {/* Scrollable Client List */}
+        {/* Lista */}
         <div className="flex-1 overflow-y-auto bg-white">
           {clients.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center py-16 px-4 text-center max-w-sm mx-auto">
-              <Users size={28} className="text-slate-300 mb-3" />
-              <h3 className="text-sm font-semibold text-slate-800">
+              <Users size={30} className="text-slate-300 mb-3" />
+              <h3 className="text-xs font-black uppercase tracking-wider text-slate-700">
                 Tu directorio está vacío
               </h3>
               <p className="text-xs text-slate-500 mt-1">
@@ -353,24 +388,24 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                 <button
                   type="button"
                   onClick={openAddForm}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded bg-[#040D16] hover:bg-slate-800 text-white transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-black uppercase rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 transition-colors cursor-pointer shadow-sm"
                 >
-                  <Plus size={14} className="text-[#2CB1C9]" />
-                  Agregar cliente
+                  <Plus size={14} className="stroke-[3]" />
+                  Agregar Cliente
                 </button>
                 <button
                   type="button"
                   onClick={onSeedExamples}
-                  className="px-3.5 py-2 text-xs font-medium rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer"
+                  className="px-3.5 py-2 text-xs font-bold rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer"
                 >
-                  Cargar ejemplos
+                  + Ejemplos
                 </button>
               </div>
             </div>
           ) : filteredClients.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center py-16 px-4 text-center max-w-sm mx-auto">
-              <Search size={24} className="text-slate-300 mb-3" />
-              <h3 className="text-sm font-semibold text-slate-800">
+              <Search size={26} className="text-slate-300 mb-3" />
+              <h3 className="text-xs font-black uppercase tracking-wider text-slate-700">
                 No se encontraron clientes
               </h3>
               <p className="text-xs text-slate-500 mt-1">
@@ -379,7 +414,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer"
+                className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-lg bg-[#2CB1C9] hover:bg-[#259eb4] text-slate-950 transition-colors cursor-pointer"
               >
                 <FilterX size={13} />
                 Limpiar búsqueda
@@ -397,22 +432,22 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                   <li
                     key={stableKey}
                     className={`px-4 sm:px-6 py-3.5 transition-colors ${
-                      isBeingEdited ? "bg-[#2CB1C9]/5" : "hover:bg-slate-50/80"
+                      isBeingEdited ? "bg-amber-50/70" : "hover:bg-cyan-50/35"
                     }`}
                   >
-                    <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.2fr)_140px_minmax(0,1fr)_190px] gap-2 md:gap-4 md:items-center">
+                    <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.2fr)_140px_minmax(0,1fr)_205px] gap-2 md:gap-4 md:items-center">
                       {/* Razón social */}
                       <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-900 truncate">
+                        <div className="text-sm font-bold text-slate-900 truncate">
                           {client.nombre}
                         </div>
-                        <div className="text-xs text-slate-500 tabular-nums md:hidden mt-0.5">
+                        <div className="text-[11px] font-mono text-slate-500 tabular-nums md:hidden mt-0.5">
                           {client.ruc ? `RUC ${client.ruc}` : "Sin RUC"}
                         </div>
                       </div>
 
-                      {/* RUC (desktop) */}
-                      <div className="hidden md:block text-xs text-slate-600 tabular-nums truncate">
+                      {/* RUC */}
+                      <div className="hidden md:block text-xs font-mono font-semibold text-slate-600 tabular-nums truncate">
                         {client.ruc || <span className="text-slate-400">—</span>}
                       </div>
 
@@ -420,7 +455,9 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                       <div className="text-xs text-slate-600 min-w-0 truncate">
                         {client.contacto || client.telefono ? (
                           <span>
-                            {client.contacto || "Sin contacto"}
+                            <span className="font-medium text-slate-700">
+                              {client.contacto || "Sin contacto"}
+                            </span>
                             {client.telefono && (
                               <>
                                 <span className="text-slate-300 mx-1.5">·</span>
@@ -435,21 +472,21 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                         )}
                       </div>
 
-                      {/* Actions */}
+                      {/* Acciones cromáticas */}
                       <div className="flex items-center justify-end gap-1.5 pt-1 md:pt-0">
                         <button
                           type="button"
                           onClick={() => onSelectClient(client)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-[#2CB1C9]/40 bg-[#2CB1C9]/10 hover:bg-[#2CB1C9] text-[#0b687a] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-extrabold rounded-lg border border-[#2CB1C9] bg-[#040D16] hover:bg-black text-[#2CB1C9] transition-all whitespace-nowrap shrink-0 cursor-pointer active:scale-95"
                         >
-                          <Check size={13} />
-                          <span>Seleccionar</span>
+                          <Check size={13} className="stroke-[3]" />
+                          <span>Cargar</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => openEditForm(client)}
-                          className="p-1.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition-colors shrink-0 cursor-pointer"
+                          className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-amber-200 bg-amber-50/80 hover:bg-amber-100 text-amber-700 transition-all shrink-0 cursor-pointer"
                           title="Editar cliente"
                           aria-label={`Editar ${client.nombre}`}
                         >
@@ -459,7 +496,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
                         <button
                           type="button"
                           onClick={() => onTrashClient(client)}
-                          className="p-1.5 rounded border border-slate-200 bg-white hover:bg-red-50 hover:border-red-200 text-slate-500 hover:text-red-600 transition-colors shrink-0 cursor-pointer"
+                          className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-rose-200/80 bg-rose-50/50 hover:bg-rose-600 text-rose-500 hover:text-white transition-all shrink-0 cursor-pointer"
                           title="Enviar a la papelera"
                           aria-label={`Enviar ${client.nombre} a la papelera`}
                         >
@@ -474,18 +511,27 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
           )}
         </div>
 
-        {/* Footer */}
-        <footer className="bg-slate-50 border-t border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-3 text-xs text-slate-500">
+        {/* Pie */}
+        <footer className="bg-slate-100 border-t border-slate-200 px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-3 text-xs">
             {clients.length > 0 && (
               <button
                 type="button"
                 onClick={onClearDirectory}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 hover:text-red-800 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg border border-rose-200 transition-colors cursor-pointer"
                 title="Enviar todos los clientes a la papelera (las cotizaciones históricas no se modifican)"
               >
                 <Trash2 size={13} />
-                Vaciar directorio de clientes
+                Vaciar directorio
+              </button>
+            )}
+            {clients.length > 0 && (
+              <button
+                type="button"
+                onClick={onSeedExamples}
+                className="text-[11px] font-bold text-[#2CB1C9] hover:underline cursor-pointer"
+              >
+                + Ejemplos
               </button>
             )}
           </div>
@@ -493,7 +539,7 @@ export const DirectoryModal: React.FC<DirectoryModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-1.5 text-xs font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-9 px-5 text-xs font-extrabold uppercase tracking-wider rounded-lg bg-slate-800 hover:bg-slate-900 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Cerrar
           </button>
